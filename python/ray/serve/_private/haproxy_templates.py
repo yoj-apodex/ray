@@ -62,7 +62,7 @@ HAPROXY_CONFIG_TEMPLATE = """global
     # rfc5424 metrics socket (level `debug`) when metrics are enabled -- mirroring
     # the proxy, which records their metric but not their access log.
     log {{ config.log_target }} local0 info
-    stats socket {{ config.socket_path }} mode 666 level admin expose-fd listeners
+    stats socket {{ config.socket_path }} mode 600 level admin expose-fd listeners
     stats timeout 30s
     maxconn {{ config.maxconn }}
     nbthread {{ config.nbthread }}
@@ -227,10 +227,8 @@ frontend http_frontend
     {%- endif %}
     {%- endfor %}
     acl is_router_request var(txn.router_app) -m found
-    # Drop client-supplied Serve-owned headers, also on requests sent straight
-    # to an application that a router application routes to: its replicas trust
-    # these headers.
-    http-request del-header {{ ingress_request_router_header_prefix }} -m beg
+    # Drop client-supplied Serve-owned headers.
+    http-request del-header {{ ingress_request_router_header_prefix }} -m beg if is_router_request
     http-request wait-for-body time {{ ingress_request_router_timeout_s }}s if is_router_request
     http-request lua.route_via_router_application if is_router_request
     http-request return status 503 content-type text/plain lf-string "Router application failed: %[var(txn.router_failed)]" hdr X-Serve-Reason %[var(txn.router_failed)] hdr Retry-After 1 if is_router_request !{ var(txn.router_backend) -m found }
@@ -285,6 +283,10 @@ frontend http_frontend
     {%- endif %}
     # Static routing based on path prefixes in decreasing length then alphabetical order
 {%- for backend in backends %}
+    {%- if backend.is_router_application_target %}
+    # Only router applications route to this application, so its own path 404s.
+    use_backend default_backend if is_{{ backend.name or 'unknown' }}
+    {%- else %}
     {%- if has_ingress_request_router and backend.ingress_request_router_servers %}
     use_backend {{ backend.name or 'unknown' }}-via-ingress-request-router if is_{{ backend.name or 'unknown' }} { var(txn.via_ingress_request_router) -m found }
     {%- if backend.fallback_server %}
@@ -293,6 +295,7 @@ frontend http_frontend
     {%- endif %}
     {%- endif %}
     use_backend {{ backend.name or 'unknown' }} if is_{{ backend.name or 'unknown' }}
+    {%- endif %}
 {%- endfor %}
     default_backend default_backend
 backend default_backend
@@ -435,6 +438,11 @@ frontend grpc_frontend
     bind {{ config.grpc_frontend_host }}:{{ config.grpc_frontend_port }} proto h2
     mode http
     log global
+    {%- if config.grpc_timeout_client_fin_ms %}
+    # Close idle connections a soft-stopping worker has sent GOAWAY on, so
+    # clients reconnect to the new worker instead of waiting on them.
+    timeout client-fin {{ config.grpc_timeout_client_fin_ms }}ms
+    {%- endif %}
     # No per-request ingress-metrics log line here (unlike http_frontend): a
     # gRPC call's real status is `grpc-status`, sent in HTTP/2 trailers on
     # success, and HAProxy cannot read trailers in log-format (haproxy/haproxy#112).
