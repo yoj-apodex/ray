@@ -46,6 +46,7 @@ from ray.serve._private.constants import (
     RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S,
     RAY_SERVE_HAPROXY_CONFIG_FILE_LOC,
     RAY_SERVE_HAPROXY_EXPORTER_SOCKET_PATH,
+    RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS,
     RAY_SERVE_HAPROXY_H2_BE_INITIAL_WINDOW_SIZE,
     RAY_SERVE_HAPROXY_H2_BE_MAX_CONCURRENT_STREAMS,
     RAY_SERVE_HAPROXY_H2_FE_INITIAL_WINDOW_SIZE,
@@ -99,7 +100,10 @@ from ray.serve._private.haproxy_templates import (
     HAPROXY_GRPC_HEALTHZ_RULES_TEMPLATE,
     HAPROXY_HEALTHZ_RULES_TEMPLATE,
 )
-from ray.serve._private.logging_utils import get_component_logger_file_path
+from ray.serve._private.logging_utils import (
+    get_component_logger_absolute_file_path,
+    get_component_logger_file_path,
+)
 from ray.serve._private.long_poll import LongPollClient, LongPollNamespace
 from ray.serve._private.proxy import (
     ProxyActorInterface,
@@ -284,10 +288,15 @@ def _format_router_application_pools_lua(
         remote_pool_lua = format_pool(remote)
         session_path = _router_application_session_path(backend)
         session_lua = f"s = {_lua_str(session_path)}, " if session_path else ""
+        timeout_lua = (
+            f"t = {float(backend.router_route_timeout_s)}, "
+            if backend.router_route_timeout_s is not None
+            else ""
+        )
         entries.append(
             f"    [{_lua_str(backend.name)}] = {{ app = {_lua_str(backend.app_name)}, "
             f"p = {_lua_str(backend.path_prefix or '/')}, "
-            f"{session_lua}"
+            f"{session_lua}{timeout_lua}"
             f"local_pool = {{ {local_pool_lua} }}, "
             f"remote_pool = {{ {remote_pool_lua} }} }}"
         )
@@ -648,6 +657,14 @@ class BackendConfig:
     # When set, the application serves as an application level router.
     is_router_application: bool = False
 
+    # When set, only router applications route to this application, so it
+    # gets no public route.
+    is_router_application_target: bool = False
+
+    # How long to wait for a router application's decision. None uses
+    # RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S.
+    router_route_timeout_s: Optional[float] = None
+
     # The app name for this backend.
     app_name: str = field(default_factory=str)
 
@@ -777,6 +794,8 @@ class HAProxyConfig:
     timeout_client_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_CLIENT_S
     timeout_server_s: Optional[int] = RAY_SERVE_HAPROXY_TIMEOUT_SERVER_S
     timeout_http_request_s: Optional[int] = None
+    # In ms. See RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS.
+    grpc_timeout_client_fin_ms: int = RAY_SERVE_HAPROXY_GRPC_TIMEOUT_CLIENT_FIN_MS
     hard_stop_after_s: Optional[int] = RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S
     # See RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S.
     close_spread_time_s: Optional[int] = RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S
@@ -925,7 +944,9 @@ class HAProxyConfig:
             routes = {
                 be.path_prefix: be.app_name
                 for be in backends
-                if be.app_name and be.path_prefix
+                if be.app_name
+                and be.path_prefix
+                and not be.is_router_application_target
             }
             routes_json = json.dumps(routes, separators=(",", ":"), ensure_ascii=False)
 
@@ -2334,14 +2355,7 @@ class HAProxyManager(ProxyActorInterface):
 
     def _get_logging_config(self) -> Optional[str]:
         """Get the logging configuration (for testing purposes)."""
-        log_file_path = None
-        for handler in logger.handlers:
-            if isinstance(handler, logging.handlers.MemoryHandler) and isinstance(
-                handler.target, logging.FileHandler
-            ):
-                log_file_path = handler.target.baseFilename
-
-        return log_file_path
+        return get_component_logger_absolute_file_path()
 
     def _generate_server_name(self, target: Target) -> str:
         # The server name is derived from the replica's actor name, with the
@@ -2399,6 +2413,8 @@ class HAProxyManager(ProxyActorInterface):
             fallback_server=fallback_server,
             protocol=target_group.protocol,
             is_router_application=target_group.is_router_application,
+            is_router_application_target=target_group.is_router_application_target,
+            router_route_timeout_s=target_group.router_route_timeout_s,
         )
 
     async def _reload_haproxy(self) -> None:

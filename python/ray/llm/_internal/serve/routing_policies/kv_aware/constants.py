@@ -20,8 +20,6 @@ KV_TOKEN_METADATA_KEY = "kv_token_metadata"
 # It carries prefill's KV transfer params (base64 JSON), or is empty when the
 # router didn't run prefill and decode should serve the whole request.
 KV_TRANSFER_PARAMS_HEADER = SERVE_INGRESS_ROUTER_HEADER_PREFIX + "kv-transfer-params"
-# P/D: name of the backend application the P/D router application routes to.
-PD_BACKEND_APP_NAME = "pd-backend"
 
 # How each P/D stage's selection service costs a replica. The lowest cost wins.
 # - Prefill: queued prefill tokens plus the request's uncached tokens. The scale
@@ -95,7 +93,7 @@ SESSION_AFFINITY_MODE = "soft"
 
 # routing_stats keys for an LLMRouter's replica mesh endpoint and an LLMServer's
 # lifecycle event endpoint. The mesh key is suffixed with the tracked
-# deployment's name, since a P/D router has one mesh per stage.
+# deployment's app and name, since a P/D router has one mesh per stage.
 KV_REPLICA_SYNC_METADATA_KEY = "kv_replica_sync_metadata"
 KV_LIFECYCLE_METADATA_KEY = "kv_lifecycle_metadata"
 

@@ -10,6 +10,8 @@ tracker the same way, through ``PDRouter``.
 import asyncio
 from contextlib import contextmanager
 import glob
+import http.client
+import json
 import os
 from pathlib import Path
 import socket
@@ -30,13 +32,22 @@ from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
 )
+from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (
+    get_kv_token_tracker,
+)
 from ray.llm._internal.serve.routing_policies.kv_aware.vllm.kv_events import (
     configure_kv_events_for_kv_routing,
 )
 from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_router import (
     LLMPDRouter,
 )
-from ray.serve._private.constants import RAY_SERVE_HAPROXY_SOCKET_PATH
+from ray.llm._internal.serve.serving_patterns.prefill_decode.pd_server import (
+    PDPrefillServer,
+)
+from ray.serve._private.constants import (
+    RAY_SERVE_HAPROXY_SOCKET_PATH,
+    SERVE_NAMESPACE,
+)
 from ray.serve._private.haproxy import HAProxyApi
 from ray.serve.config import RequestRouterConfig
 from ray.serve.context import _get_global_client
@@ -46,6 +57,8 @@ from ray.serve.llm import LLMConfig, ModelLoadingConfig, build_openai_app
 from ray.serve.llm.request_router import KVAwareRouter
 
 MODEL_ID = "Qwen/Qwen3-0.6B"
+# KV cache block size the tests count prompt blocks in.
+BLOCK_SIZE = 16
 
 
 def build_kv_config(
@@ -77,6 +90,7 @@ def build_kv_config(
             ),
         ),
         engine_kwargs=dict(
+            block_size=BLOCK_SIZE,
             max_model_len=2048,
             gpu_memory_utilization=0.4,
         ),
@@ -144,8 +158,8 @@ class LLMRouter(_LLMRouter):
         # Record KVAwareRouter's choices so tests can see where each session
         # turn routed. Selections a test makes through ``select_worker`` skip
         # the record.
-        tracker = self._kv_token_tracker
-        self._select_worker = select_worker = tracker.select_worker
+        self._tracker = get_kv_token_tracker(self._handle.deployment_id)
+        self._select_worker = select_worker = self._tracker.select_worker
 
         async def recorded_select_worker(request_id, *args, session_id=None, **kwargs):
             selection = await select_worker(
@@ -160,7 +174,7 @@ class LLMRouter(_LLMRouter):
             )
             return selection
 
-        tracker.select_worker = recorded_select_worker
+        self._tracker.select_worker = recorded_select_worker
 
     def _push_prompt_tokens(self, *, token_endpoint, replica_id, request_token_ids):
         key = super()._push_prompt_tokens(
@@ -180,7 +194,7 @@ class LLMRouter(_LLMRouter):
         """(Test only) Mark this router's booking of ``request_id`` prefilled.
         Returns whether it held one."""
         try:
-            await self._kv_token_tracker._svc.prefill_complete(request_id)
+            await self._tracker._svc.prefill_complete(request_id)
             return True
         except Exception:
             return False
@@ -189,7 +203,7 @@ class LLMRouter(_LLMRouter):
         """(Test only) Free this router's booking of ``request_id``. Returns
         whether it held one."""
         try:
-            await self._kv_token_tracker._svc.free_reservation(request_id)
+            await self._tracker._svc.free_reservation(request_id)
             return True
         except Exception:
             return False
@@ -208,15 +222,15 @@ class LLMRouter(_LLMRouter):
 
     def get_kv_event_worker_replicas(self):
         """(Test only) Registered Dynamo worker id -> replica full id mapping."""
-        return dict(self._kv_token_tracker._replica_id_by_worker)
+        return dict(self._tracker._replica_id_by_worker)
 
     def get_candidate_worker_ids(self):
         """(Test only) Workers currently tracked from running replicas."""
-        return sorted(self._kv_token_tracker._replica_id_by_worker)
+        return sorted(self._tracker._replica_id_by_worker)
 
     def get_registered_worker_ids(self):
         """(Test only) Worker ids the selection service can currently schedule."""
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return []
         workers = svc.list_workers(
@@ -240,7 +254,7 @@ class LLMRouter(_LLMRouter):
         service salts its KV hashes with it, so the base model and each adapter
         see disjoint blocks for the same tokens.
         """
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return {}
         scores = await svc.overlap_scores(
@@ -256,7 +270,7 @@ class LLMRouter(_LLMRouter):
     async def get_worker_active_requests(self, worker_id):
         """(Test only) In-flight requests the service tracks as active load on
         ``worker_id`` -- the count scoring factors in."""
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return 0
         for model in svc.loads(
@@ -271,7 +285,7 @@ class LLMRouter(_LLMRouter):
         """(Test only) Full tracked load for ``worker_id`` (active requests plus
         potential prefill tokens and decode blocks -- the token-load state
         scoring consumes), or ``None`` when the worker is untracked."""
-        svc = self._kv_token_tracker._svc
+        svc = self._tracker._svc
         if svc is None:
             return None
         for model in svc.loads(
@@ -314,12 +328,12 @@ class LLMRouter(_LLMRouter):
 
     def get_replica_mesh_peers(self):
         """(Test only) Mesh endpoints registered with this router's selector."""
-        return self._kv_token_tracker._svc.list_replica_peers()
+        return self._tracker._svc.list_replica_peers()
 
     def get_lifecycle_sources(self):
         """(Test only) Engine lifecycle endpoints this router's selector
         subscribes to."""
-        return self._kv_token_tracker._svc.list_worker_publishers()
+        return self._tracker._svc.list_worker_publishers()
 
     async def select_worker(
         self,
@@ -359,7 +373,7 @@ class LLMRouter(_LLMRouter):
 
         A query: it neither binds the session nor books load.
         """
-        selection = await self._kv_token_tracker._svc.select(
+        selection = await self._tracker._svc.select(
             {
                 "model_name": SELECTION_MODEL_NAME,
                 "routing_group": SELECTION_ROUTING_GROUP,
@@ -373,8 +387,8 @@ class LLMRouter(_LLMRouter):
 
 @contextmanager
 def patch_ingress():
-    """Deploy with the introspection ``LLMRouter`` subclass as the ingress, and
-    ``PDRouter`` as the P/D router.
+    """Deploy with the introspection ``LLMRouter`` subclass as the ingress,
+    ``PDRouter`` as the P/D router, and ``PDPrefill`` as the prefill server.
 
     This test-only module is available to the driver, not Serve replicas.
     Pickle it by value so the patched ingress can deserialize there.
@@ -391,6 +405,11 @@ def patch_ingress():
                 "LLMPDRouter",
                 PDRouter,
             ),
+            mock.patch(
+                "ray.llm._internal.serve.serving_patterns.prefill_decode.builder."
+                "PDPrefillServer",
+                PDPrefill,
+            ),
         ):
             yield
     finally:
@@ -398,6 +417,7 @@ def patch_ingress():
 
 
 PD_URL = "http://127.0.0.1:8000"
+PD_BACKEND_APP_NAME = "pd-backend"
 PD_ROUTER_APP_NAME = "pd-router"
 
 
@@ -425,7 +445,9 @@ class PDRouter(LLMPDRouter):
         tracker.select_worker = select_and_record
 
     def _tracker(self, stage):
-        return self._prefill_tracker if stage == "prefill" else self._kv_token_tracker
+        if stage == "prefill":
+            return self._prefill_tracker
+        return get_kv_token_tracker(self._handle.deployment_id)
 
     def _replica_of(self, stage, worker_id):
         return self._tracker(stage)._replica_id_by_worker[worker_id]
@@ -434,6 +456,13 @@ class PDRouter(LLMPDRouter):
         """(Test only) {request id: {stage: replica, "router": this router
         replica}} for every request this router routed."""
         return self._picks
+
+    def get_actor_of_request(self, request_id):
+        """(Test only) This router replica's actor if it routed ``request_id``,
+        to kill it. Broadcast it; the others return ``None``."""
+        if request_id not in self._picks:
+            return None
+        return ray.get_runtime_context().current_actor
 
     def get_worker_loads(self, stage):
         """(Test only) {replica: load} as this router's ``stage`` selection
@@ -507,10 +536,123 @@ class PDRouter(LLMPDRouter):
             return False
 
 
+class PDPrefill(PDPrefillServer):
+    """(Test only) PDPrefillServer that reports its engine's unfinished
+    requests over the deployment handle."""
+
+    def get_num_unfinished_requests(self):
+        return self.engine._engine_client.get_num_unfinished_requests()
+
+
+@serve.deployment(ray_actor_options={"num_cpus": 0})
+class Ping:
+    """(Test only) A small application to deploy, which makes HAProxy reload."""
+
+    def __call__(self, request):
+        return "pong"
+
+
 def pd_broadcast(method, *args):
     """Call a ``PDRouter`` method on every router replica."""
     router = serve.get_deployment_handle("LLMRouter", app_name=PD_ROUTER_APP_NAME)
     return router.broadcast(method, *args).results()
+
+
+def pd_prefill_broadcast(method, *, return_exceptions=False, **kwargs):
+    """Call a ``PDPrefill`` method on every prefill replica."""
+    deployments = serve.status().applications[PD_BACKEND_APP_NAME].deployments
+    (prefill,) = [name for name in deployments if name.startswith("Prefill:")]
+    handle = serve.get_deployment_handle(prefill, app_name=PD_BACKEND_APP_NAME)
+    return handle.broadcast(method, **kwargs).results(
+        return_exceptions=return_exceptions
+    )
+
+
+@contextmanager
+def pd_prefill_paused():
+    """Freeze every prefill replica's engine. Requests wait in its queue until
+    the context exits."""
+    pd_prefill_broadcast("pause", mode="keep", clear_cache=False)
+    try:
+        yield
+    finally:
+        # A replica the test killed can't resume.
+        for result in pd_prefill_broadcast("resume", return_exceptions=True):
+            if isinstance(result, Exception) and not isinstance(result, RayActorError):
+                raise result
+
+
+def pd_prefill_unfinished():
+    """How many requests the prefill replicas' engines hold."""
+    return sum(pd_prefill_broadcast("get_num_unfinished_requests"))
+
+
+class PendingCompletion:
+    """A completion sent through the P/D router application. Read its response
+    later, or disconnect first."""
+
+    def __init__(self, model, prompt):
+        self.request_id = uuid.uuid4().hex
+        self._connection = http.client.HTTPConnection(
+            PD_URL.removeprefix("http://"), timeout=180
+        )
+        self._connection.request(
+            "POST",
+            "/v1/completions",
+            body=json.dumps(
+                {"model": model, "prompt": prompt, "max_tokens": 8, "temperature": 0}
+            ),
+            headers={
+                "Content-Type": "application/json",
+                "x-request-id": self.request_id,
+            },
+        )
+
+    def response(self):
+        """The response's status and ``X-Serve-Reason`` header."""
+        response = self._connection.getresponse()
+        return response.status, response.getheader("X-Serve-Reason")
+
+    def disconnect(self):
+        self._connection.close()
+
+
+def kill_serve_replica(replica_id):
+    ray.kill(ray.get_actor(replica_id, namespace=SERVE_NAMESPACE))
+
+
+PING_APP_NAME = "ping"
+
+
+def reload_haproxy():
+    """Deploy ``Ping``, which makes HAProxy reload, and wait until the new
+    HAProxy process serves it. The caller deletes ``PING_APP_NAME``."""
+    module = sys.modules[__name__]
+    ray.cloudpickle.register_pickle_by_value(module)
+    try:
+        serve.run(Ping.bind(), name=PING_APP_NAME, route_prefix="/ping")
+    finally:
+        ray.cloudpickle.unregister_pickle_by_value(module)
+    wait_for_condition(
+        lambda: requests.get(f"{PD_URL}/ping", timeout=5).status_code == 200,
+        timeout=60,
+    )
+
+
+def wait_until_pd_recovered(model, num_routers, num_replicas, killed=()):
+    """Wait until Serve has replaced killed replicas: every router tracks
+    ``num_replicas`` replicas of each stage, none of them in ``killed``, and
+    HAProxy reaches them all."""
+    wait_for_condition(
+        lambda: len(pd_broadcast("get_picks")) == num_routers
+        and all(
+            len(loads) == num_replicas and not set(killed) & set(loads)
+            for stage in ("prefill", "decode")
+            for loads in pd_loads(stage)
+        ),
+        timeout=600,
+    )
+    wait_for_pd_ready(model)
 
 
 def pd_completion(model, prompt, headers=None, **body):
@@ -647,7 +789,7 @@ def wait_for_pd_ready(model):
     then the router can pick a decode replica HAProxy doesn't know yet, and
     that request fails with a 503.
     """
-    deployments = serve.status().applications["pd-backend"].deployments
+    deployments = serve.status().applications[PD_BACKEND_APP_NAME].deployments
     (decode,) = [d for name, d in deployments.items() if name.startswith("Decode:")]
     wait_for_condition(
         lambda: _haproxy_decode_servers() == decode.replica_states["RUNNING"],

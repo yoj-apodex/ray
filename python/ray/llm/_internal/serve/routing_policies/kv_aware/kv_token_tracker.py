@@ -240,7 +240,7 @@ class KVTokenTracker:
         # that builds the tracker.
         self._serve_deployment_id = serve_deployment_id
         # DYN_ROUTER_* router config of this tracker's selection service, e.g.
-        # a P/D stage's cost model.
+        # a P/D stage's scoring objective.
         self._selection_svc_env = selection_svc_env or {}
         # The other replicas of this LLMRouter deployment are its mesh peers.
         self._router_replica_id = serve.get_replica_context().replica_id
@@ -343,6 +343,9 @@ class KVTokenTracker:
             try:
                 # The selection service reads its router config from the
                 # environment once, at construction.
+                # TODO(https://github.com/ai-dynamo/dynamo/issues/21232): Pass the
+                # router config to SelectionService's constructor and remove
+                # _override_env.
                 with _override_env(self._selection_svc_env):
                     self._svc = SelectionService(
                         indexer_threads=self._indexer_threads,
@@ -522,10 +525,16 @@ class KVTokenTracker:
 
     @property
     def _replica_sync_key(self) -> str:
-        """routing_stats key of this tracker's mesh endpoint. It names the
-        tracked deployment, so a P/D router's prefill and decode trackers
-        advertise separately and each only peers with its own stage."""
-        return f"{KV_REPLICA_SYNC_METADATA_KEY}:{self._serve_deployment_id.name}"
+        """routing_stats key of this tracker's mesh endpoint. The key names the
+        tracked deployment and its app, so each tracker in a router replica
+        advertises its own endpoint and peers only with trackers of the same
+        deployment. For example, a P/D router's prefill and decode trackers, or
+        a router's trackers of same-named deployments in two apps."""
+        deployment_id = self._serve_deployment_id
+        return (
+            f"{KV_REPLICA_SYNC_METADATA_KEY}:"
+            f"{deployment_id.app_name}:{deployment_id.name}"
+        )
 
     def replica_sync_routing_stats(self) -> Dict[str, Any]:
         """Routing stats advertising this tracker's replica mesh endpoint."""
@@ -687,27 +696,25 @@ class KVTokenTracker:
             return  # The selection failed, so nothing was booked.
         # Assumes request ids are unique among in-flight requests, so freeing by
         # id can't release a later request's booking that reused this id.
-        try:
-            await self._svc.free_reservation(request_id)
-        except Exception as e:
-            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
-                return  # release_request freed it first.
-            logger.warning(
-                "Failed to free the reservation of abandoned request %s.",
-                request_id,
-                exc_info=True,
-            )
+        await self._free_reservation(request_id)
 
     def release_request(self, request_id: str) -> None:
         """Free ``request_id``'s booking without waiting. For a request the
         engine may never report, e.g. one that failed before reaching it."""
+        self._schedule(self._free_reservation(request_id))
 
-        async def free() -> None:
-            # Fails if the engine did report the request, which already freed it.
-            with contextlib.suppress(Exception):
-                await self._svc.free_reservation(request_id)
-
-        self._schedule(free())
+    async def _free_reservation(self, request_id: str) -> None:
+        try:
+            await self._svc.free_reservation(request_id)
+        except Exception as e:
+            # The engine reported the request, or the other path freed it first.
+            if getattr(e, "status_code", None) == _NOT_BOOKED_STATUS_CODE:
+                return
+            logger.warning(
+                "Failed to free the reservation of request %s.",
+                request_id,
+                exc_info=True,
+            )
 
 
 # Keyed by the tracked deployment, so a P/D router can track prefill and decode.

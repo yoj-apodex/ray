@@ -33,7 +33,7 @@ The best policy depends on your workload. You can configure different routers th
 The router scores replicas with the selection service from [NVIDIA Dynamo](https://github.com/ai-dynamo/dynamo), which Ray Serve LLM runs in-process inside the ingress replica. The selection service is responsible for request scoring, while Ray Serve manages replica discovery, request orchestration, request lifecycle, and KV event transport and synchronization. Install it in your cluster environment, for example in the image:
 
 ```bash
-pip install "ai-dynamo>=1.4.0"
+pip install "ai-dynamo>=1.8.0"
 ```
 
 ## Configuration
@@ -47,7 +47,7 @@ export RAY_SERVE_INGRESS_REQUEST_ROUTER_FORWARD_BODY=1
 ```
 
 :::{note}
-With body forwarding enabled, `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE` sets HAProxy's request-buffer cap (8 MiB by default). HAProxy sends only a prefix of larger bodies to the router. Raise it when `serve_haproxy_ingress_router_truncations_total` shows that this truncation is affecting body-aware routing; a larger buffer increases HAProxy memory use and can delay routing and TTFT.
+With body forwarding enabled, `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_BUFSIZE` sets HAProxy's request-buffer cap (16 MiB by default, enough for a 1M-token prompt). HAProxy sends only a prefix of larger bodies to the router. Raise it when `serve_haproxy_ingress_router_truncations_total` shows that this truncation is affecting body-aware routing; a larger buffer increases HAProxy memory use and can delay routing and TTFT.
 :::
 
 Then select the router through `request_router_config`:
@@ -231,7 +231,8 @@ Ray Serve LLM keeps the KV cache and token load views synchronized across ingres
 
 ```yaml
 applications:
-  # The router application routes to the application with this name.
+  # The router application routes to the application named by its
+  # backend_app_name argument, pd-backend by default.
   - name: pd-backend
     route_prefix: /pd-backend
     import_path: ray.serve.llm:build_pd_openai_app
@@ -258,28 +259,35 @@ applications:
         num_replicas: 2
 ```
 
-For each chat or completions request, a router replica:
+For each chat, completions or messages request, a router replica:
 
 1. Tokenizes the prompt once, for both stages.
 1. Selects a prefill replica by its queued prefill tokens plus the request's uncached tokens, then runs prefill on it. Decode load doesn't affect this choice.
 1. Selects a decode replica by decode load alone. KV cache overlap doesn't affect this choice, because the decode replica receives the prompt's KV cache from the prefill replica.
 1. Returns the decode replica to HAProxy, which forwards the request to it. The decode replica streams the response directly to the client.
 
-Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. As with other `KVAwareRouter` deployments, HAProxy uses consistent hashing to send a session's requests to the same router replica, which can reuse the tokenized conversation prefix across turns.
+### Behavior and limits
 
-The router splits only chat and completions requests that carry a single prompt. A decode replica serves any other request by itself.
+1. **Sessions**: Requests with the same `x-session-id` stay on one prefill replica, which holds the session's KV cache, regardless of KV cache overlap or prefill load. They also stay on one decode replica, regardless of decode load. As with other `KVAwareRouter` deployments, HAProxy uses consistent hashing to send a session's requests to the same router replica, which can reuse the tokenized conversation prefix across turns.
+1. **Requests the router doesn't split**: The router splits chat, completions and Anthropic messages (`/v1/messages`) requests that carry a single prompt. A decode replica serves any other request by itself, such as a batch of prompts or a `/v1/responses` request. The router picks that replica at random and doesn't count the request's load on it.
+1. **Connectors**: The router supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
+1. **Long prefills**: Prefill runs before the router returns its decision, so HAProxy waits for it, up to 10 minutes by default. Router replicas that shut down also wait that long for their in-flight requests. To change both, set `route_timeout_s` in the router application's arguments:
 
-The router application supports connectors that hand off the KV cache after prefill completes, such as `NixlConnector`. It doesn't support `MoRIIOConnector` yet.
+   ```yaml
+   args:
+     <<: *pd_args
+     route_timeout_s: 900
+   ```
 
-Prefill runs before the router returns its decision, so HAProxy waits for it. Set `RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S` above your longest expected prefill, including queueing. The default is 5 seconds. For example, to allow 30 seconds:
+   HAProxy reloads when replicas start or stop, and its old process ends requests still running 120 seconds after a reload. If prefill plus the response can take longer, raise that limit, and close the old process's idle connections sooner so it can exit:
 
-```bash
-export RAY_SERVE_HAPROXY_INGRESS_REQUEST_ROUTER_TIMEOUT_S=30
-```
+   ```bash
+   export RAY_SERVE_HAPROXY_HARD_STOP_AFTER_S=900
+   export RAY_SERVE_HAPROXY_CLOSE_SPREAD_TIME_S=10
+   ```
 
-A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. So does a request that the router sends to a decode replica that just started and that HAProxy hasn't loaded yet. Retry these requests.
-
-The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
+1. **Failed routing**: A request that the router can't route, for example because its prefill replica died, fails with a 503 instead of falling back to an unrouted replica. Retry these requests.
+1. **Runtime environment**: The router's runtime environment merges the `env_vars` of both configs. Where both set a variable, such as `FASTOKENS_SEGMENT_CACHE`, the prefill config's value wins.
 
 ### Multi-LoRA and data parallel attention
 
