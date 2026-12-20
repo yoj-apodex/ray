@@ -30,7 +30,7 @@ def _post(route, **body):
 
 
 @pytest.mark.requires_4GPU
-class TestPDKvServeConfig:
+class TestPDKVServeConfig:
     @pytest.fixture(scope="class")
     def model(self):
         config, model = load_pd_config("serve_pd_kv_router.yaml")
@@ -50,7 +50,7 @@ class TestPDKvServeConfig:
         )
         wait_for_pd_ready(model)
         yield model
-        serve.shutdown()
+        shutdown_serve_and_wait_for_controller()
 
     def test_streamed_completion(self, model):
         with requests.post(
@@ -105,7 +105,8 @@ class TestPDKvServeConfig:
         assert "801" in response["choices"][0]["text"]
 
     def test_decode_only_requests(self, model):
-        """The router only splits single-prompt chat and completions requests."""
+        """A decode replica serves the requests the router doesn't split by
+        itself."""
         response = requests.get(f"{PD_URL}/v1/models", timeout=30)
         assert response.status_code == 200
         assert model in [m["id"] for m in response.json()["data"]]

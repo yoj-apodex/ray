@@ -1,7 +1,7 @@
 import asyncio
 import uuid
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import msgspec
 from fastapi import FastAPI, HTTPException, Request
@@ -159,7 +159,6 @@ class LLMRouter:
     _warned_no_routing_key: bool = False
     _warned_no_token_endpoint: bool = False
     _base_model_id: Optional[str] = None
-    _kv_token_trackers: Sequence["KVTokenTracker"] = ()
 
     async def __init__(
         self,
@@ -173,9 +172,7 @@ class LLMRouter:
         self._tokenizer = None
         self._token_sender = None
         # Every KVTokenTracker this router owns, one per tracked deployment.
-        self._kv_token_trackers = []
-        # The tracker of ``server``'s deployment (KV-aware deployments only).
-        self._kv_token_tracker = None
+        self._kv_token_trackers: List["KVTokenTracker"] = []
         # A non-None llm_config signals pre-routing tokenization, which the
         # builder binds only for a KV-aware request router.
         if llm_config is not None:
@@ -202,15 +199,13 @@ class LLMRouter:
         Must stay synchronous and run before ``__init__``'s first ``await``, so
         no replica update arrives before the subscription.
         """
-        self._kv_token_tracker = self._build_kv_token_tracker(
-            llm_config, server, selection_svc_env
-        )
+        tracker = self._build_kv_token_tracker(llm_config, server, selection_svc_env)
         # Lazy import: pyzmq is not a Ray runtime dependency, so keep it off
         # the non-KV ingress import path.
         from ray.llm._internal.serve.routing_policies.kv_aware import token_channel
 
         self._token_sender = token_channel.TokenSender()
-        self._kv_token_tracker.subscribe_token_endpoints(self._token_sender.connect)
+        tracker.subscribe_token_endpoints(self._token_sender.connect)
         init_tokenization_bypass_counter()
 
     def _build_kv_token_tracker(
@@ -219,11 +214,8 @@ class LLMRouter:
         handle: DeploymentHandle,
         selection_svc_env: Optional[Dict[str, str]] = None,
     ) -> "KVTokenTracker":
-        """Build the tracker of ``handle``'s LLMServer deployment.
-
-        Call before ``handle`` is initialized: its KVAwareRouter looks the
-        tracker up by deployment when it starts.
-        """
+        """Build the KV token tracker of ``handle``'s deployment and keep it
+        for shutdown and routing stats."""
         from ray.llm._internal.serve.routing_policies.kv_aware.kv_token_tracker import (  # noqa: E501
             build_kv_token_tracker,
         )
@@ -241,6 +233,7 @@ class LLMRouter:
         try:
             return await self.route_request(request)
         except (RuntimeError, DeploymentUnavailableError) as e:
+            logger.exception("Failed to route the request, returning 503.")
             raise HTTPException(status_code=503, detail=str(e))
 
     async def route_request(self, request: Request) -> Dict[str, Any]:

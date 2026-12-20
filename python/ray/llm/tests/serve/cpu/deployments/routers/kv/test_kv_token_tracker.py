@@ -26,6 +26,7 @@ from ray.llm._internal.serve.routing_policies.kv_aware import kv_token_tracker
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
     KV_LIFECYCLE_METADATA_KEY,
     OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
+    REQUEST_TOKEN_IDS_KWARG,
     SELECTION_MODEL_NAME,
     SELECTION_ROUTING_GROUP,
 )
@@ -42,9 +43,11 @@ from ray.llm._internal.serve.routing_policies.kv_aware.lifecycle import (
 )
 from ray.llm._internal.serve.routing_policies.kv_aware.token_channel import TokenSender
 from ray.serve._private.common import (
+    DeploymentHandleSource,
     DeploymentID,
     DeploymentTargetInfo,
     ReplicaID,
+    RequestMetadata,
     RunningReplicaInfo,
 )
 from ray.serve._private.constants import SERVE_CONTROLLER_NAME, SERVE_NAMESPACE
@@ -53,6 +56,8 @@ from ray.serve._private.long_poll import (
     LongPollNamespace,
     UpdatedObject,
 )
+from ray.serve._private.request_router import PendingRequest
+from ray.serve._private.test_utils import FakeRunningReplica
 from ray.serve.config import RequestRouterConfig
 from ray.serve.llm.request_router import KVAwareRouter
 
@@ -411,19 +416,58 @@ async def test_raising_autoscaling_callback_does_not_fail_selection():
 
 
 @pytest.mark.asyncio
-async def test_reselect_moves_booking():
-    """Serve picks again when a request's first pick can't take it. The request
-    stays booked once, on the new pick."""
+async def test_full_replica_waits_and_books_once():
+    """While the picked replica is full, Serve keeps asking KVAwareRouter again,
+    backing off in between, until the caller gives up or a replica has room.
+    The request stays booked once."""
     pytest.importorskip("dynamo.llm")
     tracker = _NoLongPollTracker()
-    worker_ids = await _register_workers(tracker, ["repick-r0", "repick-r1"])
+    worker_ids = await _register_workers(tracker, ["full-r0", "full-r1"])
+    replicas = [
+        FakeRunningReplica("full-r0", max_ongoing_requests=1),
+        FakeRunningReplica("full-r1", max_ongoing_requests=1),
+    ]
+    router = KVAwareRouter(
+        deployment_id=_ENGINE_DEPLOYMENT_ID,
+        handle_source=DeploymentHandleSource.REPLICA,
+        self_actor_id="fake-actor-id",
+        initial_backoff_s=0.05,
+        backoff_multiplier=1,
+        max_backoff_s=0.05,
+    )
+    router.initialize_state()
+    router._kv_token_tracker = tracker
+    router.update_replicas(replicas)
+    picks = 0
+    select_worker = tracker.select_worker
+
+    async def count_picks(*args, **kwargs):
+        nonlocal picks
+        picks += 1
+        return await select_worker(*args, **kwargs)
+
+    tracker.select_worker = count_picks
+    for replica in replicas:
+        replica.set_queue_len_response(1)
+    pending = PendingRequest(
+        args=[],
+        kwargs={REQUEST_TOKEN_IDS_KWARG: _turn(1)},
+        metadata=RequestMetadata(request_id="a", internal_request_id="a"),
+    )
     try:
-        first = (await tracker.select_worker("a", _turn(1), worker_ids))["worker_id"]
-        other = _other(worker_ids, first)
-        second = await tracker.select_worker("a", _turn(1), [other])
-        assert second["worker_id"] == other
-        assert _active_requests(tracker, first) == 0
-        assert _active_requests(tracker, other) == 1
+        routing = asyncio.ensure_future(router._choose_replica_for_request(pending))
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.shield(routing), timeout=0.5)
+        # Without backoff, Serve picks thousands of times a second.
+        assert 2 <= picks <= 20
+        assert sum(_active_requests(tracker, w) for w in worker_ids) == 1
+
+        for replica in replicas:
+            replica.set_queue_len_response(0)
+        routed = await asyncio.wait_for(routing, timeout=5)
+        routed_worker = get_worker_id(routed.replica_id.unique_id)
+        assert _active_requests(tracker, routed_worker) == 1
+        assert _active_requests(tracker, _other(worker_ids, routed_worker)) == 0
     finally:
         await tracker.shutdown()
 
@@ -577,7 +621,7 @@ def _router_targets(endpoints_by_id):
                 actor_name=f"actor-{uid}",
                 max_ongoing_requests=1000,
                 routing_stats=(
-                    {"kv_replica_sync_metadata:LLMServer": {"endpoint": endpoint}}
+                    {"kv_replica_sync_metadata:app:LLMServer": {"endpoint": endpoint}}
                     if endpoint
                     else {}
                 ),
@@ -642,6 +686,23 @@ async def test_longpoll_drives_mesh_peers_and_lifecycle_sources():
             ("register", "tcp://e:3"),
         ],
     )
+
+
+def test_same_named_deployments_get_separate_mesh_keys():
+    """A router replica can track deployments with the same name from two apps.
+    Each tracker advertises its mesh endpoint under its own routing stats key, so
+    neither replaces the other's when the router merges them."""
+    stats = {}
+    for port, app_name in ((5001, "app-a"), (5002, "app-b")):
+        tracker = _NoServiceTracker(
+            serve_deployment_id=DeploymentID(name="LLMServer", app_name=app_name)
+        )
+        # Only the advertised endpoint matters here, not a running service.
+        tracker._svc = object()
+        tracker._replica_sync_port = port
+        stats.update(tracker.replica_sync_routing_stats())
+    endpoints = {entry["endpoint"].rsplit(":", 1)[1] for entry in stats.values()}
+    assert endpoints == {"5001", "5002"}
 
 
 @pytest.mark.asyncio
@@ -950,6 +1011,29 @@ async def test_cancelled_selection_frees_its_booking(released_by_caller):
     finally:
         for tracker in (owner, peer):
             await tracker.shutdown()
+
+
+class _NotBookedError(Exception):
+    status_code = 404
+
+
+@pytest.mark.parametrize(
+    "error, warned", [(_NotBookedError(), False), (RuntimeError("down"), True)]
+)
+@pytest.mark.asyncio
+async def test_release_request_logs_unexpected_errors(error, warned):
+    """Releasing a request the engine already reported is expected. Any other
+    failure to free its booking is logged."""
+    tracker = _NoServiceTracker()
+
+    async def free_reservation(request_id):
+        raise error
+
+    tracker._svc = SimpleNamespace(free_reservation=free_reservation)
+    with patch.object(kv_token_tracker, "logger") as logger:
+        tracker.release_request("req")
+        await async_wait_for_condition(lambda: not tracker._pending_tasks)
+    assert logger.warning.called is warned
 
 
 # ---- LongPoll replica-membership tracking -----------------------------------

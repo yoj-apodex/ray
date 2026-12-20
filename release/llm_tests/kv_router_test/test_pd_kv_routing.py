@@ -10,12 +10,16 @@ import uuid
 import pytest
 import requests
 
+import ray
 from ray import serve
 from ray._common.test_utils import wait_for_condition
 
 from utils import (
     PD_URL,
+    PING_APP_NAME,
+    PendingCompletion,
     deploy_pd_apps,
+    kill_serve_replica,
     pd_book,
     pd_broadcast,
     pd_completion,
@@ -23,8 +27,14 @@ from utils import (
     pd_loads,
     pd_other_replica,
     pd_picks,
+    pd_prefill_paused,
+    pd_prefill_unfinished,
+    pd_replicas,
+    reload_haproxy,
+    shutdown_serve_and_wait_for_controller,
     wait_until_pd_cached,
     wait_until_pd_idle,
+    wait_until_pd_recovered,
 )
 
 
@@ -34,12 +44,12 @@ def _new_prompt():
 
 
 @pytest.mark.requires_4GPU
-class TestPDKvRouting:
+class TestPDKVRouting:
     @pytest.fixture(scope="class")
     def model(self):
         model = deploy_pd_apps("serve_pd_kv_router.yaml")
         yield model
-        serve.shutdown()
+        shutdown_serve_and_wait_for_controller()
 
     @pytest.fixture(autouse=True)
     def idle(self, model):
@@ -202,6 +212,96 @@ class TestPDKvRouting:
             pd_completion(model, _new_prompt())[1]["router"] for _ in range(6)
         }
         assert len(other_routers) == 2
+
+    def test_messages_request_is_split(self, model):
+        """The router runs an Anthropic messages request's prefill on a prefill
+        replica, and the decode replica pulls its KV cache from there."""
+        request_id = uuid.uuid4().hex
+        response = requests.post(
+            f"{PD_URL}/v1/messages",
+            json={
+                "model": model,
+                "max_tokens": 8,
+                "messages": [{"role": "user", "content": _new_prompt()}],
+            },
+            headers={"x-request-id": request_id},
+            timeout=120,
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["type"] == "message"
+        assert set(pd_picks(request_id)) == {"prefill", "decode", "router"}
+
+    @pytest.mark.parametrize("fault", ["client_disconnect", "route_timeout"])
+    def test_fault_during_prefill_frees_it(self, model, fault):
+        """A fault while a request waits for prefill fails the request, frees
+        its bookings on every router, and drops it from the prefill replica's
+        engine, all before prefill runs."""
+        with pd_prefill_paused():
+            request = PendingCompletion(model, _new_prompt())
+            wait_for_condition(lambda: pd_prefill_unfinished() == 1)
+            if fault == "client_disconnect":
+                request.disconnect()
+            else:
+                assert request.response() == (503, "router_timeout")
+            wait_until_pd_idle()
+            wait_for_condition(lambda: pd_prefill_unfinished() == 0)
+
+    def test_router_dies_during_prefill(self, model):
+        """A router replica that dies while its request waits for prefill fails
+        the request. The prefill replica still runs it, and its completion
+        frees the request's bookings on the other router."""
+        num_routers = len(pd_broadcast("get_picks"))
+        num_replicas = len(pd_replicas("prefill"))
+        with pd_prefill_paused():
+            request = PendingCompletion(model, _new_prompt())
+            wait_for_condition(lambda: pd_prefill_unfinished() == 1)
+            (router,) = [
+                actor
+                for actor in pd_broadcast("get_actor_of_request", request.request_id)
+                if actor is not None
+            ]
+            ray.kill(router)
+            assert request.response() == (503, "router_timeout")
+        wait_for_condition(lambda: pd_prefill_unfinished() == 0)
+        wait_until_pd_recovered(model, num_routers, num_replicas)
+
+    def test_haproxy_reload_during_prefill(self, model):
+        """An HAProxy reload while a request waits for prefill doesn't cut it:
+        the old HAProxy process finishes it."""
+        try:
+            with pd_prefill_paused():
+                request = PendingCompletion(model, _new_prompt())
+                wait_for_condition(lambda: pd_prefill_unfinished() == 1)
+                reload_haproxy()
+            assert request.response()[0] == 200
+        finally:
+            # Deleting it waits out the replica's drain, longer than the
+            # route timeout, so it runs after the request finishes.
+            serve.delete(PING_APP_NAME)
+
+    def test_prefill_replica_dies_during_prefill(self, model):
+        """A prefill replica that dies while a request waits for prefill fails
+        the request and frees its bookings on every router.
+
+        The decode replicas still hold the dead replica's GPU memory, so the
+        test restarts them too. Only then can Serve start the replacement.
+        """
+        num_routers = len(pd_broadcast("get_picks"))
+        num_replicas = len(pd_replicas("prefill"))
+        decode_replicas = pd_replicas("decode")
+        with pd_prefill_paused():
+            request = PendingCompletion(model, _new_prompt())
+            wait_for_condition(lambda: pd_prefill_unfinished() == 1)
+            prefill = pd_picks(request.request_id)["prefill"]
+            kill_serve_replica(prefill)
+            assert request.response()[0] == 503
+            wait_until_pd_idle()
+        for replica in decode_replicas:
+            kill_serve_replica(replica)
+        wait_until_pd_recovered(
+            model, num_routers, num_replicas, killed=[prefill, *decode_replicas]
+        )
 
 
 if __name__ == "__main__":
