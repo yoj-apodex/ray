@@ -24,6 +24,7 @@ from ray.llm._internal.serve.core.configs.llm_config import LLMConfig
 from ray.llm._internal.serve.core.ingress.router import LLMRouter
 from ray.llm._internal.serve.routing_policies.kv_aware import kv_token_tracker
 from ray.llm._internal.serve.routing_policies.kv_aware.constants import (
+    DECODE_SELECTION_SVC_ENV,
     KV_LIFECYCLE_METADATA_KEY,
     OUTSTANDING_EFFECTIVE_PREFILL_TOKENS,
     REQUEST_TOKEN_IDS_KWARG,
@@ -176,6 +177,37 @@ def test_session_ttl_config(monkeypatch, ttl_s, as_object):
     )
     tracker = build_kv_token_tracker(config, "dep-id")
     assert tracker.session_affinity_ttl_s == ttl_s
+
+
+@pytest.mark.parametrize(
+    "router_kwargs,expected_env",
+    [
+        ({}, DECODE_SELECTION_SVC_ENV),
+        (
+            {"kv_overlap_score_credit": 1.5, "active_request_weight": 2},
+            {
+                **DECODE_SELECTION_SVC_ENV,
+                "DYN_ROUTER_KV_OVERLAP_SCORE_CREDIT": "1.5",
+                "DYN_ROUTER_DECODE_ACTIVE_REQUEST_WEIGHT": "2",
+            },
+        ),
+    ],
+)
+def test_scoring_weights_config(monkeypatch, router_kwargs, expected_env):
+    """The scoring weights in a deployment's request_router_kwargs override
+    its P/D stage's defaults. KVAwareRouter accepts them too, since Serve
+    passes it the same kwargs."""
+    monkeypatch.setattr(kv_token_tracker, "KVTokenTracker", _SpyTracker)
+    config = _llm_config()
+    config.deployment_config["request_router_config"] = {
+        "request_router_class": KVAwareRouter,
+        "request_router_kwargs": router_kwargs,
+    }
+    tracker = build_kv_token_tracker(config, "dep-id", DECODE_SELECTION_SVC_ENV)
+    assert tracker.selection_svc_env == expected_env
+    router = KVAwareRouter.__new__(KVAwareRouter)
+    router._deployment_id = "dep-id"
+    router.initialize_state(**router_kwargs)
 
 
 def test_router_binds_tracker():
@@ -1034,6 +1066,35 @@ async def test_release_request_logs_unexpected_errors(error, warned):
         tracker.release_request("req")
         await async_wait_for_condition(lambda: not tracker._pending_tasks)
     assert logger.warning.called is warned
+
+
+class _AlreadyBookedError(Exception):
+    status_code = 409
+
+
+@pytest.mark.asyncio
+async def test_new_pick_books_when_first_booking_is_gone():
+    """When Serve picks a request's replica again, its first booking may
+    already be gone, e.g. expired. The request is still booked on the new pick."""
+    tracker = _NoServiceTracker()
+    picks = 0
+
+    async def select_and_reserve(request):
+        nonlocal picks
+        picks += 1
+        if picks == 1:
+            raise _AlreadyBookedError()
+        return {"worker_id": 1}
+
+    async def free_reservation(request_id):
+        raise _NotBookedError()
+
+    tracker._svc = SimpleNamespace(
+        select_and_reserve=select_and_reserve, free_reservation=free_reservation
+    )
+    assert await tracker._select_and_reserve({"selection_id": "req"}) == {
+        "worker_id": 1
+    }
 
 
 # ---- LongPoll replica-membership tracking -----------------------------------
