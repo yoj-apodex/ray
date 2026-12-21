@@ -47,6 +47,57 @@ from ray.util.scheduling_strategies import (
     SchedulingStrategyT,
 )
 
+
+def _cpu_placement(metadata, runtime_env, selector, worker_driver, gpu_driver):
+    """Resolve once, before PENDING. Old submissions don't declare cpu.arch."""
+    default = os.getenv("APODEX_MIXED_CPU_DEFAULT")
+    requested = (metadata or {}).get("cpu.arch")
+    if default is None:
+        if requested is not None:
+            raise ValueError("cpu.arch requires a mixed CPU cluster")
+        return metadata, runtime_env, selector
+
+    groups = {"x86_64": "cpu", "arm64": "cpu-arm"}
+    arch = default if requested is None else requested
+    if default not in groups or arch not in groups:
+        raise ValueError("cpu.arch must be x86_64 or arm64")
+    if os.getenv("RAY_RUNTIME_ENV_HOOK") != "apodex_ray_gpu.hook.mixed_runtime_env_hook":
+        raise ValueError("mixed CPU placement hook is missing")
+    group = groups[arch]
+    runtime = dict(runtime_env or {})
+    env = dict(runtime.get("env_vars") or {})
+    for key in (
+        "RAY_RUNTIME_ENV_HOOK",
+        "RAY_ENABLE_UV_RUN_RUNTIME_ENV",
+        "APODEX_MIXED_CPU_DEFAULT",
+        "APODEX_CPU_ARCH",
+        "APODEX_WORKER_ARCH",
+        "APODEX_CPUS_PER_WORKER",
+        "APODEX_CPU_CAPS",
+    ):
+        if key in env:
+            raise ValueError(f"{key} is reserved for CPU placement")
+    for key in ("APODEX_TASK_NODE_GROUP", "APODEX_DAFT_NODE_GROUP"):
+        # Legacy Luigi always sends 'cpu', even for the implicit default.
+        if env.get(key) == "cpu-arm" and group != "cpu-arm":
+            raise ValueError(f"{key} conflicts with cpu.arch={arch}")
+        if env.get(key) == "cpu":
+            env[key] = group
+    if arch == "arm64" and env.get("VIRTUAL_ENV") and env.get("APODEX_CLUSTER") == "cpu1":
+        raise ValueError("cpu1 needs paired Python environments for arm64")
+    # An absent group or an explicit GPU group is meaningful to legacy
+    # GPU jobs. Use a separate CPU selection for unlabelled helper tasks.
+    env["APODEX_CPU_ARCH"] = arch
+    runtime["env_vars"] = env
+    if worker_driver and not gpu_driver:
+        # The normal zero-resource driver retains its hard Head affinity.
+        selector = dict(selector or {})
+        # A resource-bearing driver still needs its x86 interpreter.
+        if selector.setdefault("ray.io/node-group", "cpu") != "cpu":
+            raise ValueError("entrypoint_label_selector conflicts with x86 driver")
+    return {**(metadata or {}), "cpu.arch": arch}, runtime, selector
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -719,6 +770,20 @@ class JobManager:
             if error_message:
                 raise ValueError(error_message)
         validate_log_id(submission_id)
+        metadata, runtime_env, entrypoint_label_selector = _cpu_placement(
+            metadata,
+            runtime_env,
+            entrypoint_label_selector,
+            any(
+                (
+                    entrypoint_num_cpus,
+                    entrypoint_memory,
+                    entrypoint_resources,
+                    entrypoint_label_selector,
+                )
+            ),
+            bool(entrypoint_num_gpus),
+        )
         job_info = JobInfo(
             execution_id=uuid.uuid4().hex if write_execution_ids() else None,
             entrypoint=entrypoint,
