@@ -544,7 +544,11 @@ class GcsServerUnregisterNodeReplyTest : public GcsServerTest {
 };
 
 TEST_F(GcsServerUnregisterNodeReplyTest, TestDuplicateUnregisterReleasesRpcSlots) {
-  constexpr int64_t kRpcTimeoutMs = 2000;
+  struct ReplyResult {
+    bool ok = false;
+    std::string detail;
+  };
+
   const auto make_unregister_request = [](const std::string &node_id) {
     rpc::UnregisterNodeRequest request;
     request.set_node_id(node_id);
@@ -559,33 +563,57 @@ TEST_F(GcsServerUnregisterNodeReplyTest, TestDuplicateUnregisterReleasesRpcSlots
   ASSERT_TRUE(RegisterNode(register_request));
 
   rpc::UnregisterNodeReply first_reply;
-  ASSERT_TRUE(
-      client_
-          ->SyncUnregisterNode(
-              make_unregister_request(node->node_id()), &first_reply, kRpcTimeoutMs)
-          .ok());
+  ASSERT_TRUE(client_
+                  ->SyncUnregisterNode(make_unregister_request(node->node_id()),
+                                       &first_reply,
+                                       timeout_ms_.count())
+                  .ok());
   EXPECT_EQ(StatusCode(first_reply.status().code()), StatusCode::OK);
 
   // Send more duplicate unregister requests concurrently than the handler's
   // in-flight RPC limit. Each one must reply so the server recycles its slot.
-  std::vector<std::future<bool>> duplicate_replies;
+  std::vector<std::future<ReplyResult>> duplicate_replies;
   for (int i = 0; i < kMaxActiveRpcsPerHandler + 2; ++i) {
-    auto promise = std::make_shared<std::promise<bool>>();
+    auto promise = std::make_shared<std::promise<ReplyResult>>();
     duplicate_replies.push_back(promise->get_future());
     client_->UnregisterNode(
         make_unregister_request(node->node_id()),
         [promise](const Status &status, const rpc::UnregisterNodeReply &reply) {
-          promise->set_value(status.ok() &&
-                             StatusCode(reply.status().code()) == StatusCode::OK);
+          ReplyResult result;
+          result.ok =
+              status.ok() && StatusCode(reply.status().code()) == StatusCode::OK;
+          result.detail = result.ok
+                              ? "OK"
+                              : "callback status=" + status.ToString() +
+                                    ", reply.status().code=" +
+                                    std::to_string(reply.status().code());
+          promise->set_value(std::move(result));
         },
-        kRpcTimeoutMs);
+        timeout_ms_.count());
   }
-  bool all_replied = true;
-  for (auto &reply : duplicate_replies) {
-    all_replied = WaitReady(std::move(reply), timeout_ms_) && all_replied;
+  std::vector<std::string> failures;
+  for (size_t i = 0; i < duplicate_replies.size(); ++i) {
+    auto &reply = duplicate_replies[i];
+    std::string detail;
+    if (reply.wait_for(timeout_ms_) == std::future_status::ready) {
+      ReplyResult result = reply.get();
+      if (result.ok) {
+        continue;
+      }
+      detail = result.detail;
+    } else {
+      detail = "no callback within " + std::to_string(timeout_ms_.count()) + "ms";
+    }
+    failures.push_back("request " + std::to_string(i) + ": " + detail);
   }
-  ASSERT_TRUE(all_replied)
-      << "duplicate UnregisterNode requests exhausted the handler's RPC slots";
+  std::string failure_message;
+  for (const auto &failure : failures) {
+    failure_message += "\n" + failure;
+  }
+  ASSERT_TRUE(failures.empty())
+      << "duplicate UnregisterNode requests did not all receive OK replies "
+         "(an unreplied request leaks the handler's in-flight RPC slot):"
+      << failure_message;
 
   // A normal unregister must still receive a reply before the RPC deadline.
   auto another_node = GenNodeInfo();
@@ -595,7 +623,7 @@ TEST_F(GcsServerUnregisterNodeReplyTest, TestDuplicateUnregisterReleasesRpcSlots
 
   rpc::UnregisterNodeReply normal_reply;
   const Status normal_status = client_->SyncUnregisterNode(
-      make_unregister_request(another_node->node_id()), &normal_reply, kRpcTimeoutMs);
+      make_unregister_request(another_node->node_id()), &normal_reply, timeout_ms_.count());
   ASSERT_TRUE(normal_status.ok()) << normal_status.ToString();
   EXPECT_EQ(StatusCode(normal_reply.status().code()), StatusCode::OK);
 }
