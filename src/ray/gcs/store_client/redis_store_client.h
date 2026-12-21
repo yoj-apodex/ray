@@ -17,6 +17,7 @@
 #include <gtest/gtest_prod.h>
 
 #include <memory>
+#include <optional>
 #include <queue>
 #include <string>
 #include <utility>
@@ -159,10 +160,11 @@ class RedisStoreClient : public StoreClient {
                    const std::string &key,
                    Postable<void(bool)> callback) override;
 
-  void AsyncCompareDelete(const std::string &table_name,
+  void AsyncCompareAndSet(const std::string &table_name,
                           const std::string &key,
                           const std::string &expected,
-                          Postable<void(bool)> callback) override;
+                          std::optional<std::string> replacement,
+                          Postable<void(Status, bool)> callback) override;
 
   void AsyncBatchDelete(const std::string &table_name,
                         const std::vector<std::string> &keys,

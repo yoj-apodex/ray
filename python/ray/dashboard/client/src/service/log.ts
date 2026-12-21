@@ -17,6 +17,7 @@ export type StateApiLogInput = {
    * If filename is provided, suffix is not necessary
    */
   filename?: string | null;
+  archiveSubmissionId?: string;
   /**
    * -1 for all lines.
    */
@@ -31,6 +32,7 @@ export type StateApiLogInput = {
 export const getStateApiDownloadLogUrl = ({
   nodeId,
   filename,
+  archiveSubmissionId,
   taskId,
   actorId,
   suffix,
@@ -50,6 +52,9 @@ export const getStateApiDownloadLogUrl = ({
     ...(nodeId !== undefined ? [`node_id=${encodeURIComponent(nodeId)}`] : []),
     ...(filename !== undefined
       ? [`filename=${encodeURIComponent(filename)}`]
+      : []),
+    ...(archiveSubmissionId !== undefined
+      ? [`archive_submission_id=${encodeURIComponent(archiveSubmissionId)}`]
       : []),
     ...(taskId !== undefined ? [`task_id=${encodeURIComponent(taskId)}`] : []),
     ...(actorId !== undefined

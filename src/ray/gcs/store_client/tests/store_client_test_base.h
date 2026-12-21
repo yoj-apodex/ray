@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -194,7 +195,7 @@ class StoreClientTestBase : public ::testing::Test {
     WaitPendingDone();
   }
 
-  void TestAsyncCompareDelete() {
+  void TestAsyncCompareAndSet() {
     const std::string key("lease\0key", 9);
     const std::string current("owner\0new", 9);
     auto put = [&](const std::string &value) {
@@ -207,37 +208,50 @@ class StoreClientTestBase : public ::testing::Test {
           {[this](bool) { --pending_count_; }, *io_service_pool_->Get()});
       WaitPendingDone();
     };
-    auto compare_delete = [&](const std::string &expected, bool should_delete) {
+    auto compare = [&](const std::string &expected,
+                       bool should_change,
+                       std::optional<std::string> next = std::nullopt) {
       ++pending_count_;
-      auto callback = [this, should_delete](bool deleted) {
-        EXPECT_EQ(deleted, should_delete);
+      auto callback = [this, should_change](ray::Status status, bool changed) {
+        EXPECT_TRUE(status.ok());
+        EXPECT_EQ(changed, should_change);
         --pending_count_;
       };
-      store_client_->AsyncCompareDelete(
-          table_name_, key, expected, {callback, *io_service_pool_->Get()});
+      store_client_->AsyncCompareAndSet(
+          table_name_, key, expected, next, {callback, *io_service_pool_->Get()});
       WaitPendingDone();
     };
-    compare_delete("", false);
+    compare("", false);
+    compare("", false, current);
     put(current);
-    compare_delete(std::string("owner\0old", 9), false);
-    compare_delete(current, true);
-    compare_delete(current, false);
+    compare(std::string("owner\0old", 9), false);
+    compare("stale", false, "wrong");
+    compare(current, true, "");
+    compare(current, false);
+    compare("", true, current);
+    compare(current, true);
+    compare(current, false);
     put("");
-    compare_delete("", true);
+    compare("", true);
 
     // Two consumers of the same value must not both report success.
     put(current);
     auto winners = std::make_shared<std::atomic<int>>(0);
-    auto consume = [this, winners](bool deleted) {
-      if (deleted) {
+    auto consume = [this, winners](ray::Status status, bool changed) {
+      EXPECT_TRUE(status.ok());
+      if (changed) {
         ++*winners;
       }
       --pending_count_;
     };
     pending_count_ += 2;
     for (int i = 0; i < 2; ++i) {
-      store_client_->AsyncCompareDelete(
-          table_name_, key, current, {consume, *io_service_pool_->Get()});
+      store_client_->AsyncCompareAndSet(
+          table_name_,
+          key,
+          current,
+          i ? std::make_optional<std::string>("new") : std::nullopt,
+          {consume, *io_service_pool_->Get()});
     }
     WaitPendingDone();
     EXPECT_EQ(winners->load(), 1);

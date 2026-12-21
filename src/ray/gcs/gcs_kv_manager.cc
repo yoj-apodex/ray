@@ -101,13 +101,34 @@ void GcsInternalKVManager::HandleInternalKVCompareDelete(
     GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
     return;
   }
-  auto callback = [reply, send_reply_callback](bool deleted) {
+  auto callback = [reply, send_reply_callback](Status result, bool deleted) {
     reply->set_deleted_num(deleted ? 1 : 0);
-    GCS_RPC_SEND_REPLY(send_reply_callback, reply, Status::OK());
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, result);
   };
-  kv_instance_->CompareDelete(request.namespace_(),
+  kv_instance_->CompareAndSet(request.namespace_(),
                               request.key(),
                               request.expected(),
+                              std::nullopt,
+                              {std::move(callback), io_context_});
+}
+
+void GcsInternalKVManager::HandleInternalKVComparePut(
+    rpc::InternalKVComparePutRequest request,
+    rpc::InternalKVComparePutReply *reply,
+    rpc::SendReplyCallback send_reply_callback) {
+  auto status = ValidateKey(request.key());
+  if (!status.ok()) {
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
+    return;
+  }
+  auto callback = [reply, send_reply_callback](Status result, bool updated) {
+    reply->set_updated(updated);
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, result);
+  };
+  kv_instance_->CompareAndSet(request.namespace_(),
+                              request.key(),
+                              request.expected(),
+                              std::move(*request.mutable_value()),
                               {std::move(callback), io_context_});
 }
 

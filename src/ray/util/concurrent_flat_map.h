@@ -132,16 +132,22 @@ class ConcurrentFlatMap {
     return write_lock.Get().erase(key) > 0;
   }
 
-  // Compare and erase under one lock so a concurrent replacement cannot be lost.
+  // Compare and modify under one lock so a concurrent replacement cannot be lost.
   template <typename KeyLike>
-  bool EraseIfEqual(const KeyLike &key, const ValueType &expected) {
+  bool CompareAndSet(const KeyLike &key,
+                     const ValueType &expected,
+                     std::optional<ValueType> replacement) {
     auto write_lock = map_.LockForWrite();
     auto &map = write_lock.Get();
     auto it = map.find(key);
     if (it == map.end() || it->second != expected) {
       return false;
     }
-    map.erase(it);
+    if (replacement) {
+      it->second = std::move(*replacement);
+    } else {
+      map.erase(it);
+    }
     return true;
   }
 

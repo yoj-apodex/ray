@@ -182,25 +182,25 @@ void RedisRequestContext::RedisResponseFn(redisAsyncContext *async_context,
   // Error happened.
   if (redis_reply == nullptr || redis_reply->type == REDIS_REPLY_ERROR) {
     const auto &cmd = request_cxt->redis_cmds_;
-    const bool compare_delete =
-        cmd.size() == 6 && cmd[0] == "EVAL" && cmd[1] == kCompareDelete;
+    const bool compare_and_set =
+        cmd.size() >= 2 && cmd[0] == "EVAL" && cmd[1] == kCompareAndSet;
     // READONLY rejects the write before execution. Never replay an ambiguous
-    // delete or log its arguments, and tolerate Redis ACLs that disable EVAL.
-    if (compare_delete && (!redis_reply || !redis_reply->str ||
-                           std::string(redis_reply->str).find("READONLY ") != 0 ||
-                           request_cxt->pending_retries_ == 0)) {
-      RAY_LOG(WARNING) << "Redis compare-delete failed; deletion unconfirmed.";
+    // write or log its arguments, and tolerate Redis ACLs that disable EVAL.
+    if (compare_and_set && (!redis_reply || !redis_reply->str ||
+                            std::string(redis_reply->str).find("READONLY ") != 0 ||
+                            request_cxt->pending_retries_ == 0)) {
+      RAY_LOG(WARNING) << "Redis conditional write failed. Outcome unconfirmed.";
       request_cxt->io_service_.post(
           [callback = std::move(request_cxt->callback_)]() {
             if (callback) {
               callback(nullptr);
             }
           },
-          "RedisRequestContext.CompareDeleteFailed");
+          "RedisRequestContext.CompareAndSetFailed");
       delete request_cxt;
       return;
     }
-    if (!compare_delete) {
+    if (!compare_and_set) {
       auto error_msg = redis_reply ? redis_reply->str : async_context->errstr;
       RAY_LOG(ERROR) << "Redis request [" << absl::StrJoin(request_cxt->redis_cmds_, " ")
                      << "]"

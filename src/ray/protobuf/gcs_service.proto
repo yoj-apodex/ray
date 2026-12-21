@@ -601,6 +601,18 @@ message InternalKVPutReply {
 }
 
 // Separate RPC so legacy servers cannot ignore the precondition.
+message InternalKVComparePutRequest {
+  bytes key = 1;
+  bytes namespace = 2;
+  bytes expected = 3;
+  bytes value = 4;
+}
+
+message InternalKVComparePutReply {
+  GcsStatus status = 1;
+  bool updated = 2;
+}
+
 message InternalKVCompareDeleteReply {
   GcsStatus status = 1;
   int32 deleted_num = 2;
@@ -648,6 +660,7 @@ service InternalKVGcsService {
   rpc InternalKVGet(InternalKVGetRequest) returns (InternalKVGetReply);
   rpc InternalKVMultiGet(InternalKVMultiGetRequest) returns (InternalKVMultiGetReply);
   rpc InternalKVPut(InternalKVPutRequest) returns (InternalKVPutReply);
+  rpc InternalKVComparePut(InternalKVComparePutRequest) returns (InternalKVComparePutReply);
   rpc InternalKVCompareDelete(InternalKVCompareDeleteRequest) returns (InternalKVCompareDeleteReply);
   rpc InternalKVDel(InternalKVDelRequest) returns (InternalKVDelReply);
   rpc InternalKVExists(InternalKVExistsRequest) returns (InternalKVExistsReply);

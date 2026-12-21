@@ -42,6 +42,7 @@ from ray.dashboard.modules.job.common import (
     JobSubmitRequest,
     JobSubmitResponse,
     http_uri_components_to_uri,
+    write_execution_ids,
 )
 from ray.dashboard.modules.job.pydantic_models import JobDetails, JobType
 from ray.dashboard.modules.job.utils import (
@@ -49,6 +50,7 @@ from ray.dashboard.modules.job.utils import (
     get_driver_jobs,
     get_head_node_id,
     parse_and_validate_request,
+    submission_details,
 )
 from ray.dashboard.modules.version import CURRENT_VERSION, VersionResponse
 from ray.dashboard.subprocesses.module import SubprocessModule
@@ -143,11 +145,14 @@ class JobAgentSubmissionClient:
             else:
                 await self._raise_error(resp)
 
-    async def stop_job_internal(self, job_id: str) -> JobStopResponse:
+    async def stop_job_internal(
+        self, job_id: str, execution_id=None
+    ) -> JobStopResponse:
         logger.debug(f"Stopping job with job_id={job_id}.")
 
         async with self._session.post(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/stop",
+            params={"execution_id": execution_id or ""},
             headers=self._get_headers(),
         ) as resp:
             if resp.status == 200:
@@ -169,9 +174,12 @@ class JobAgentSubmissionClient:
             else:
                 await self._raise_error(resp)
 
-    async def get_job_logs_internal(self, job_id: str) -> JobLogsResponse:
+    async def get_job_logs_internal(
+        self, job_id: str, execution_id=None
+    ) -> JobLogsResponse:
         async with self._session.get(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/logs",
+            params={"execution_id": execution_id or ""},
             headers=self._get_headers(),
         ) as resp:
             if resp.status == 200:
@@ -180,10 +188,11 @@ class JobAgentSubmissionClient:
             else:
                 await self._raise_error(resp)
 
-    async def tail_job_logs(self, job_id: str) -> AsyncIterator[str]:
+    async def tail_job_logs(self, job_id: str, execution_id=None) -> AsyncIterator[str]:
         """Get an iterator that follows the logs of a job."""
         ws = await self._session.ws_connect(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/logs/tail",
+            params={"execution_id": execution_id or ""},
             headers=self._get_headers(),
         )
 
@@ -389,7 +398,10 @@ class JobHead(SubprocessModule):
     async def conditional_delete(self, req: Request) -> Response:
         from ray.dashboard.modules.job.conditional_delete import delete_if_current
 
-        if os.environ.get("RAY_HISTORY_ALLOW_COMPARE_DELETE") != "1":
+        if (
+            not write_execution_ids()
+            or os.environ.get("RAY_HISTORY_ALLOW_COMPARE_DELETE") != "1"
+        ):
             return Response(status=503)
         try:
             body = await req.json()
@@ -455,7 +467,9 @@ class JobHead(SubprocessModule):
 
         try:
             job_agent_client = await self.get_target_agent()
-            resp = await job_agent_client.stop_job_internal(job.submission_id)
+            resp = await job_agent_client.stop_job_internal(
+                job.submission_id, job.execution_id
+            )
         except Exception:
             return Response(
                 text=traceback.format_exc(),
@@ -483,6 +497,11 @@ class JobHead(SubprocessModule):
             return Response(
                 text="Can only delete submission type jobs",
                 status=aiohttp.web.HTTPBadRequest.status_code,
+            )
+
+        if job.execution_id is not None:
+            return Response(
+                status=409, text="Use conditional deletion for versioned jobs."
             )
 
         try:
@@ -527,15 +546,7 @@ class JobHead(SubprocessModule):
         )
 
         submission_jobs = [
-            JobDetails(
-                **dataclasses.asdict(job),
-                submission_id=submission_id,
-                job_id=submission_job_drivers.get(submission_id).id
-                if submission_id in submission_job_drivers
-                else None,
-                driver_info=submission_job_drivers.get(submission_id),
-                type=JobType.SUBMISSION,
-            )
+            submission_details(submission_id, job, submission_job_drivers)
             for submission_id, job in submission_jobs.items()
         ]
         return Response(
@@ -571,7 +582,9 @@ class JobHead(SubprocessModule):
         try:
             job_agent_client = self.get_job_driver_agent_client(job)
             payload = (
-                await job_agent_client.get_job_logs_internal(job.submission_id)
+                await job_agent_client.get_job_logs_internal(
+                    job.submission_id, job.execution_id
+                )
                 if job_agent_client
                 else JobLogsResponse("")
             )
@@ -610,6 +623,7 @@ class JobHead(SubprocessModule):
         ws = aiohttp.web.WebSocketResponse()
         await ws.prepare(req)
 
+        execution_id = job.execution_id
         driver_agent_http_address = None
         while driver_agent_http_address is None:
             job = await find_job_by_ids(
@@ -617,6 +631,8 @@ class JobHead(SubprocessModule):
                 self._job_info_client,
                 job_or_submission_id,
             )
+            if not job or job.execution_id != execution_id:
+                return ws
             driver_agent_http_address = job.driver_agent_http_address
             status = job.status
             if status.is_terminal() and driver_agent_http_address is None:
@@ -627,7 +643,9 @@ class JobHead(SubprocessModule):
 
         job_agent_client = self.get_job_driver_agent_client(job)
 
-        async for lines in job_agent_client.tail_job_logs(job.submission_id):
+        async for lines in job_agent_client.tail_job_logs(
+            job.submission_id, job.execution_id
+        ):
             await ws.send_str(lines)
 
         return ws
@@ -754,9 +772,11 @@ class JobHead(SubprocessModule):
             )
             return RayActivityResponse(
                 is_active=is_active,
-                reason=f"Number of active drivers: {num_active_drivers}"
-                if num_active_drivers
-                else None,
+                reason=(
+                    f"Number of active drivers: {num_active_drivers}"
+                    if num_active_drivers
+                    else None
+                ),
                 timestamp=current_timestamp,
                 # If latest_job_end_time == 0, no jobs have finished yet so don't
                 # populate last_activity_at

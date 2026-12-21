@@ -357,6 +357,43 @@ TEST_F(GcsJobManagerTest, TestGetAllJobInfo) {
   ASSERT_EQ(all_job_info_reply4.job_info_list().size(), 101);
 }
 
+TEST_F(GcsJobManagerTest, OnlyAttachSubmissionToMatchingExecution) {
+  gcs::GcsInitData init(*gcs_table_storage_);
+  gcs_job_manager_->Initialize(init);
+  const std::string submission = "reused";
+  for (int i = 1; i <= 3; ++i) {
+    auto request = GenAddJobRequest(JobID::FromInt(i), "ns", submission);
+    if (i > 1) {
+      auto *metadata = request->mutable_data()->mutable_config()->mutable_metadata();
+      (*metadata)["ray_job_execution_id"] = i == 2 ? "previous" : "current";
+    }
+    rpc::AddJobReply added;
+    std::promise<void> ready;
+    gcs_job_manager_->HandleAddJob(
+        *request, &added, [&ready](auto...) { ready.set_value(); });
+    ready.get_future().get();
+  }
+  std::promise<void> saved;
+  fake_kv_->Put("job",
+                gcs::JobDataKey(submission),
+                R"({"status":"RUNNING","execution_id":"current"})",
+                true,
+                {[&saved](auto) { saved.set_value(); }, io_service_});
+  saved.get_future().get();
+
+  rpc::GetAllJobInfoRequest request;
+  request.set_skip_is_running_tasks_field(true);
+  rpc::GetAllJobInfoReply reply;
+  std::promise<void> done;
+  gcs_job_manager_->HandleGetAllJobInfo(
+      request, &reply, [&done](auto...) { done.set_value(); });
+  done.get_future().get();
+  ASSERT_EQ(reply.job_info_list_size(), 3);
+  for (const auto &driver : reply.job_info_list()) {
+    EXPECT_EQ(driver.has_job_info(), driver.job_id() == JobID::FromInt(3).Binary());
+  }
+}
+
 TEST_F(GcsJobManagerTest, TestGetAllJobInfoWithFilter) {
   auto job_id1 = JobID::FromInt(1);
   auto job_id2 = JobID::FromInt(2);

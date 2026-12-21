@@ -439,14 +439,21 @@ void GcsJobManager::HandleGetAllJobInfo(rpc::GetAllJobInfoRequest request,
                 auto status = google::protobuf::util::JsonStringToMessage(job_info_json,
                                                                           &jobs_api_info);
                 if (!status.ok()) {
-                  RAY_LOG(ERROR)
-                      << "Failed to parse JobInfo JSON into JobsAPIInfo protobuf. JSON: "
-                      << job_info_json << " Error: " << status.message();
+                  RAY_LOG(ERROR) << "Invalid JobsAPIInfo for " << job_data_key;
+                  continue;
                 }
-                // Add the JobInfo to the correct indices in the reply.
+                // Old drivers remain in the table when a submission ID is reused.
+                // Only attach the matching execution, or a legacy pair.
                 for (int j : job_data_key_to_indices.at(job_data_key)) {
-                  reply->mutable_job_info_list(j)->mutable_job_info()->CopyFrom(
-                      jobs_api_info);
+                  auto *driver = reply->mutable_job_info_list(j);
+                  const auto &metadata = driver->config().metadata();
+                  const auto it = metadata.find("ray_job_execution_id");
+                  const bool has_id = it != metadata.end();
+                  if (has_id != jobs_api_info.has_execution_id() ||
+                      (has_id && it->second != jobs_api_info.execution_id())) {
+                    continue;
+                  }
+                  driver->mutable_job_info()->CopyFrom(jobs_api_info);
                 }
               }
             }

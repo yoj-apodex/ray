@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -86,13 +87,16 @@ class StoreClient {
                            const std::string &key,
                            Postable<void(bool)> callback) = 0;
 
-  /// Atomically delete only when the stored bytes equal expected. Unsupported
-  /// stores report false and never fall back to separate get/delete calls.
-  virtual void AsyncCompareDelete(const std::string & /*table_name*/,
+  /// Atomically replace (or delete for nullopt) only on byte equality. Unsupported
+  /// stores report errors and never fall back to separate reads and writes.
+  virtual void AsyncCompareAndSet(const std::string & /*table_name*/,
                                   const std::string & /*key*/,
                                   const std::string & /*expected*/,
-                                  Postable<void(bool)> callback) {
-    std::move(callback).Post("StoreClient.AsyncCompareDelete.Unsupported", false);
+                                  std::optional<std::string> replacement,
+                                  Postable<void(Status, bool)> callback) {
+    std::move(callback).Post("StoreClient.AsyncCompareAndSet.Unsupported",
+                             Status::Invalid("Conditional writes unsupported"),
+                             false);
   }
 
   /// Batch delete data from the given table asynchronously.

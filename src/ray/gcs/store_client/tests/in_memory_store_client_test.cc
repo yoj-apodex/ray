@@ -29,7 +29,7 @@ class InMemoryStoreClientTest : public StoreClientTestBase {
   }
 };
 
-TEST_F(InMemoryStoreClientTest, AsyncCompareDeleteTest) { TestAsyncCompareDelete(); }
+TEST_F(InMemoryStoreClientTest, AsyncCompareAndSetTest) { TestAsyncCompareAndSet(); }
 
 TEST_F(InMemoryStoreClientTest, AsyncPutAndAsyncGetTest) { TestAsyncPutAndAsyncGet(); }
 

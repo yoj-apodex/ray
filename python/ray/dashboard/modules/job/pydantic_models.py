@@ -48,6 +48,8 @@ if PYDANTIC_INSTALLED:
             "Core APIs.",
         )
         execution_id: Optional[str] = None
+        driver_execution_id: Optional[str] = None
+        driver_log_filename: Optional[str] = None
         submission_id: Optional[str] = Field(
             None,
             description="A submission ID is an ID created for every job submitted via"

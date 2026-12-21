@@ -241,6 +241,10 @@ class InternalKVGcsServiceHandler {
       InternalKVCompareDeleteReply *reply,
       SendReplyCallback send_reply_callback) = 0;
 
+  virtual void HandleInternalKVComparePut(InternalKVComparePutRequest request,
+                                          InternalKVComparePutReply *reply,
+                                          SendReplyCallback send_reply_callback) = 0;
+
   virtual void HandleInternalKVDel(InternalKVDelRequest request,
                                    InternalKVDelReply *reply,
                                    SendReplyCallback send_reply_callback) = 0;

@@ -86,6 +86,8 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
                 text=f"Job {job_or_submission_id} does not exist",
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
+        if req.query.get("execution_id", "") != (job.execution_id or ""):
+            return Response(status=409, text="Job execution changed.")
         if job.type is not JobType.SUBMISSION:
             return Response(
                 text="Can only stop submission type jobs",
@@ -93,7 +95,9 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
             )
 
         try:
-            stopped = self.get_job_manager().stop_job(job.submission_id)
+            stopped = self.get_job_manager().stop_job(
+                job.submission_id, job.execution_id
+            )
             resp = JobStopResponse(stopped=stopped)
         except Exception:
             return Response(
@@ -125,6 +129,11 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
                 status=aiohttp.web.HTTPBadRequest.status_code,
             )
 
+        if job.execution_id is not None:
+            return Response(
+                status=409, text="Use conditional deletion for versioned jobs."
+            )
+
         try:
             deleted = await self.get_job_manager().delete_job(job.submission_id)
             resp = JobDeleteResponse(deleted=deleted)
@@ -153,6 +162,8 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
 
+        if req.query.get("execution_id", "") != (job.execution_id or ""):
+            return Response(status=409, text="Job execution changed.")
         if job.type is not JobType.SUBMISSION:
             return Response(
                 text="Can only get logs of submission type jobs",
@@ -160,7 +171,9 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
             )
 
         resp = JobLogsResponse(
-            logs=self.get_job_manager().get_job_logs(job.submission_id)
+            logs=self.get_job_manager().get_job_logs(
+                job.submission_id, job.execution_id
+            )
         )
         return Response(
             text=json.dumps(dataclasses.asdict(resp)), content_type="application/json"
@@ -181,6 +194,8 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
 
+        if req.query.get("execution_id", "") != (job.execution_id or ""):
+            return Response(status=409, text="Job execution changed.")
         if job.type is not JobType.SUBMISSION:
             return Response(
                 text="Can only get logs of submission type jobs",
@@ -190,7 +205,9 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
         ws = aiohttp.web.WebSocketResponse()
         await ws.prepare(req)
 
-        async for lines in self._job_manager.tail_job_logs(job.submission_id):
+        async for lines in self._job_manager.tail_job_logs(
+            job.submission_id, job.execution_id
+        ):
             await ws.send_str(lines)
 
         return ws

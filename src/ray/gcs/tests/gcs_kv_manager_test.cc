@@ -114,11 +114,19 @@ class GcsKVManagerTest : public ::testing::TestWithParam<std::string> {
 
 // This test is intended to be serialized. To avoid callback hell we define helper
 // SyncGet and SyncPut.
-TEST_P(GcsKVManagerTest, CompareDeleteScopesToNamespaceAndExecution) {
-  auto compare = [&](const std::string &expected) {
+TEST_P(GcsKVManagerTest, CompareAndSetScopesToNamespaceAndExecution) {
+  auto compare = [&](const std::string &expected,
+                     std::optional<std::string> next = std::nullopt) {
     std::promise<bool> p;
-    kv_instance->CompareDelete(
-        "job", "id", expected, {[&p](bool ok) { p.set_value(ok); }, io_service});
+    kv_instance->CompareAndSet("job",
+                               "id",
+                               expected,
+                               next,
+                               {[&p](ray::Status status, bool ok) {
+                                  EXPECT_TRUE(status.ok());
+                                  p.set_value(ok);
+                                },
+                                io_service});
     return p.get_future().get();
   };
   ASSERT_TRUE(SyncPut("job", "id", "first", false));
@@ -126,7 +134,11 @@ TEST_P(GcsKVManagerTest, CompareDeleteScopesToNamespaceAndExecution) {
   ASSERT_FALSE(SyncPut("job", "id", "second", true));
   EXPECT_FALSE(compare("first"));
   EXPECT_EQ(SyncGet("job", "id"), "second");
-  EXPECT_TRUE(compare("second"));
+  EXPECT_FALSE(compare("first", "stale"));
+  EXPECT_TRUE(compare("second", "third"));
+  EXPECT_FALSE(compare("second"));
+  EXPECT_EQ(SyncGet("job", "id"), "third");
+  EXPECT_TRUE(compare("third"));
   EXPECT_FALSE(SyncGet("job", "id").has_value());
   EXPECT_EQ(SyncGet("other", "id"), "second");
 }
