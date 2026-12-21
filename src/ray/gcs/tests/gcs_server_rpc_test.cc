@@ -142,15 +142,17 @@ class GcsServerTest : public ::testing::Test {
   }
 
   bool RegisterNode(rpc::RegisterNodeRequest request) {
-    std::promise<bool> promise;
+    // A callback can arrive after WaitReady times out and this helper returns.
+    auto promise = std::make_shared<std::promise<bool>>();
     client_->RegisterNode(
         std::move(request),
-        [&promise](const Status &status, const rpc::RegisterNodeReply &reply) {
-          RAY_CHECK_OK(status);
-          promise.set_value(true);
-        });
+        [promise](const Status &status, const rpc::RegisterNodeReply &reply) {
+          promise->set_value(status.ok() &&
+                             StatusCode(reply.status().code()) == StatusCode::OK);
+        },
+        timeout_ms_.count());
 
-    return WaitReady(promise.get_future(), timeout_ms_);
+    return WaitReady(promise->get_future(), timeout_ms_);
   }
 
   bool UnregisterNode(rpc::UnregisterNodeRequest request) {
