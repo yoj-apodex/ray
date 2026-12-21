@@ -18,7 +18,7 @@ from ray._private.accelerators.npu import NOSET_ASCEND_RT_VISIBLE_DEVICES_ENV_VA
 from ray._private.accelerators.nvidia_gpu import NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR
 from ray._private.event.event_logger import get_event_logger
 from ray._private.label_utils import validate_label_selector
-from ray._raylet import GcsClient
+from ray._raylet import GcsClient, node_labels_match_selector
 from ray.actor import ActorHandle
 from ray.core.generated.event_pb2 import Event
 from ray.dashboard.consts import (
@@ -46,6 +46,58 @@ from ray.util.scheduling_strategies import (
     NodeAffinitySchedulingStrategy,
     SchedulingStrategyT,
 )
+
+
+def _cpu_placement(metadata, runtime_env, selector, *, cpu_driver=False):
+    """Resolve once, before PENDING. Old submissions don't declare cpu.arch."""
+    default = os.getenv("APODEX_MIXED_CPU_DEFAULT")
+    requested = (metadata or {}).get("cpu.arch")
+    if default is None:
+        if requested is not None:
+            raise ValueError("cpu.arch requires a mixed CPU cluster")
+        return metadata, runtime_env, selector
+
+    groups = {"x86_64": "cpu", "arm64": "cpu-arm"}
+    arch = default if requested is None else requested
+    if default not in groups or arch not in groups:
+        raise ValueError("cpu.arch must be x86_64 or arm64")
+    if os.getenv("RAY_RUNTIME_ENV_HOOK") != "apodex_ray_gpu.hook.mixed_runtime_env_hook":
+        raise ValueError("mixed CPU placement hook is missing")
+    group = groups[arch]
+    runtime = dict(runtime_env or {})
+    env = dict(runtime.get("env_vars") or {})
+    for key in (
+        "RAY_RUNTIME_ENV_HOOK",
+        "RAY_ENABLE_UV_RUN_RUNTIME_ENV",
+        "APODEX_MIXED_CPU_DEFAULT",
+        "APODEX_CPU_ARCH",
+        "APODEX_WORKER_ARCH",
+        "APODEX_CPUS_PER_WORKER",
+        "APODEX_CPU_CAPS",
+    ):
+        if key in env:
+            raise ValueError(f"{key} is reserved for CPU placement")
+    for key in ("APODEX_TASK_NODE_GROUP", "APODEX_DAFT_NODE_GROUP"):
+        # Legacy Luigi always sends 'cpu', even for the implicit default.
+        if env.get(key) == "cpu-arm" and group != "cpu-arm":
+            raise ValueError(f"{key} conflicts with cpu.arch={arch}")
+        if env.get(key) == "cpu":
+            env[key] = group
+    if arch == "arm64" and env.get("VIRTUAL_ENV") and env.get("APODEX_CLUSTER") == "cpu1":
+        raise ValueError("cpu1 needs paired Python environments for arm64")
+    # An absent group or an explicit GPU group is meaningful to legacy
+    # GPU jobs. Use a separate CPU selection for unlabelled helper tasks.
+    env["APODEX_CPU_ARCH"] = arch
+    runtime["env_vars"] = env
+    # Keep explicit Head, GPU and custom-resource placement. Even a
+    # zero-resource driver may fall back to DEFAULT when Head lookup fails.
+    selector = dict(selector or {})
+    key = "ray.io/node-group"
+    rule = selector.setdefault(key, "cpu" if cpu_driver else "!cpu-arm")
+    if node_labels_match_selector({key: "cpu-arm"}, {key: rule}):
+        raise ValueError("entrypoint_label_selector permits an ARM driver")
+    return {**(metadata or {}), "cpu.arch": arch}, runtime, selector
+
 
 logger = logging.getLogger(__name__)
 
@@ -719,6 +771,16 @@ class JobManager:
             if error_message:
                 raise ValueError(error_message)
         validate_log_id(submission_id)
+        # The platform selector must not turn an ordinary Head driver into
+        # a resource-bearing worker request. Decide from user options only.
+        custom = bool(entrypoint_num_gpus or entrypoint_resources or entrypoint_label_selector)
+        resources_specified = custom or entrypoint_num_cpus > 0 or entrypoint_memory > 0
+        metadata, runtime_env, entrypoint_label_selector = _cpu_placement(
+            metadata,
+            runtime_env,
+            entrypoint_label_selector,
+            cpu_driver=resources_specified and not custom,
+        )
         job_info = JobInfo(
             execution_id=uuid.uuid4().hex if write_execution_ids() else None,
             entrypoint=entrypoint,
@@ -767,15 +829,6 @@ class JobManager:
         try:
             driver_logger = self._get_job_driver_logger(
                 submission_id, job_info.execution_id
-            )
-            resources_specified = any(
-                [
-                    entrypoint_num_cpus is not None and entrypoint_num_cpus > 0,
-                    entrypoint_num_gpus is not None and entrypoint_num_gpus > 0,
-                    entrypoint_memory is not None and entrypoint_memory > 0,
-                    entrypoint_resources not in [None, {}],
-                    entrypoint_label_selector not in [None, {}],
-                ]
             )
             scheduling_strategy = await self._get_scheduling_strategy(
                 resources_specified
