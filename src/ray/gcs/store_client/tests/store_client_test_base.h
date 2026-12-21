@@ -194,6 +194,55 @@ class StoreClientTestBase : public ::testing::Test {
     WaitPendingDone();
   }
 
+  void TestAsyncCompareDelete() {
+    const std::string key("lease\0key", 9);
+    const std::string current("owner\0new", 9);
+    auto put = [&](const std::string &value) {
+      ++pending_count_;
+      store_client_->AsyncPut(
+          table_name_,
+          key,
+          value,
+          true,
+          {[this](bool) { --pending_count_; }, *io_service_pool_->Get()});
+      WaitPendingDone();
+    };
+    auto compare_delete = [&](const std::string &expected, bool should_delete) {
+      ++pending_count_;
+      auto callback = [this, should_delete](bool deleted) {
+        EXPECT_EQ(deleted, should_delete);
+        --pending_count_;
+      };
+      store_client_->AsyncCompareDelete(
+          table_name_, key, expected, {callback, *io_service_pool_->Get()});
+      WaitPendingDone();
+    };
+    compare_delete("", false);
+    put(current);
+    compare_delete(std::string("owner\0old", 9), false);
+    compare_delete(current, true);
+    compare_delete(current, false);
+    put("");
+    compare_delete("", true);
+
+    // Two consumers of the same value must not both report success.
+    put(current);
+    auto winners = std::make_shared<std::atomic<int>>(0);
+    auto consume = [this, winners](bool deleted) {
+      if (deleted) {
+        ++*winners;
+      }
+      --pending_count_;
+    };
+    pending_count_ += 2;
+    for (int i = 0; i < 2; ++i) {
+      store_client_->AsyncCompareDelete(
+          table_name_, key, current, {consume, *io_service_pool_->Get()});
+    }
+    WaitPendingDone();
+    EXPECT_EQ(winners->load(), 1);
+  }
+
   void TestAsyncPutAndAsyncGet() {
     // AsyncPut without index.
     Put();

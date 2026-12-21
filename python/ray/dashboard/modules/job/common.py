@@ -127,6 +127,8 @@ class JobInfo:
     #: The driver process exit code after the driver executed. Return None if driver
     #: doesn't finish executing
     driver_exit_code: Optional[int] = None
+    # Unique per submission, including reuse of a previously deleted job ID.
+    execution_id: Optional[str] = None
 
     def __post_init__(self):
         if isinstance(self.status, str):

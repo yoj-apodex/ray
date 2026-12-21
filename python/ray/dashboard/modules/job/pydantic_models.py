@@ -47,6 +47,7 @@ if PYDANTIC_INSTALLED:
             "launched in Ray. This can be used to fetch data about jobs using Ray "
             "Core APIs.",
         )
+        execution_id: Optional[str] = None
         submission_id: Optional[str] = Field(
             None,
             description="A submission ID is an ID created for every job submitted via"

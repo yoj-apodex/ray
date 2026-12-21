@@ -385,6 +385,21 @@ class JobHead(SubprocessModule):
 
         return Response(status=aiohttp.web.HTTPOk.status_code)
 
+    @routes.post("/api/submissions/conditional-delete")
+    async def conditional_delete(self, req: Request) -> Response:
+        from ray.dashboard.modules.job.conditional_delete import delete_if_current
+
+        if os.environ.get("RAY_HISTORY_ALLOW_COMPARE_DELETE") != "1":
+            return Response(status=503)
+        try:
+            body = await req.json()
+        except ValueError:
+            return Response(status=400)
+        status = await delete_if_current(
+            body, os.environ.get("RAY_HISTORY_CLUSTER_UID"), self
+        )
+        return aiohttp.web.json_response({"deleted": status == 200}, status=status)
+
     @routes.post("/api/jobs/")
     async def submit_job(self, req: Request) -> Response:
         result = await parse_and_validate_request(req, JobSubmitRequest)

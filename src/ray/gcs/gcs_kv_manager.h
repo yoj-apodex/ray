@@ -67,6 +67,14 @@ class InternalKVInterface {
                    bool overwrite,
                    Postable<void(bool)> callback) = 0;
 
+  // Unsupported implementations must never fall back to unconditional Del.
+  virtual void CompareDelete(const std::string &ns,
+                             const std::string &key,
+                             const std::string &expected,
+                             Postable<void(bool)> callback) {
+    std::move(callback).Post("InternalKV.UnsupportedCompareDelete", false);
+  }
+
   /// Delete the key from the store.
   ///
   /// \param ns The namespace of the key.
@@ -120,6 +128,11 @@ class GcsInternalKVManager : public rpc::InternalKVGcsServiceHandler {
   void HandleInternalKVPut(rpc::InternalKVPutRequest request,
                            rpc::InternalKVPutReply *reply,
                            rpc::SendReplyCallback send_reply_callback) override;
+
+  void HandleInternalKVCompareDelete(
+      rpc::InternalKVCompareDeleteRequest request,
+      rpc::InternalKVCompareDeleteReply *reply,
+      rpc::SendReplyCallback send_reply_callback) override;
 
   void HandleInternalKVDel(rpc::InternalKVDelRequest request,
                            rpc::InternalKVDelReply *reply,

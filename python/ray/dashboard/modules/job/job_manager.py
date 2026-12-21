@@ -6,6 +6,7 @@ import random
 import string
 import time
 import traceback
+import uuid
 from typing import Any, AsyncIterator, Dict, Optional, Union
 
 import ray
@@ -543,6 +544,7 @@ class JobManager:
             if error_message:
                 raise ValueError(error_message)
         job_info = JobInfo(
+            execution_id=uuid.uuid4().hex,
             entrypoint=entrypoint,
             status=JobStatus.PENDING,
             start_time=int(time.time() * 1000),

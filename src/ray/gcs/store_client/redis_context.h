@@ -38,6 +38,11 @@ struct redisSSLContext;
 
 namespace ray::gcs {
 
+// This script cannot safely be replayed after an ambiguous transport failure.
+inline constexpr char kCompareDelete[] =
+    "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then "
+    "return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0";
+
 /// A simple reply wrapper for redis reply.
 class CallbackReply {
  public:

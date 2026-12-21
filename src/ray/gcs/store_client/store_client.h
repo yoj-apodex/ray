@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ray/common/asio/io_service_pool.h"
@@ -84,6 +85,15 @@ class StoreClient {
   virtual void AsyncDelete(const std::string &table_name,
                            const std::string &key,
                            Postable<void(bool)> callback) = 0;
+
+  /// Atomically delete only when the stored bytes equal expected. Unsupported
+  /// stores report false and never fall back to separate get/delete calls.
+  virtual void AsyncCompareDelete(const std::string & /*table_name*/,
+                                  const std::string & /*key*/,
+                                  const std::string & /*expected*/,
+                                  Postable<void(bool)> callback) {
+    std::move(callback).Post("StoreClient.AsyncCompareDelete.Unsupported", false);
+  }
 
   /// Batch delete data from the given table asynchronously.
   ///

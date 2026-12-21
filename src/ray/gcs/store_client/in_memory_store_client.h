@@ -56,6 +56,11 @@ class InMemoryStoreClient : public StoreClient {
                    const std::string &key,
                    Postable<void(bool)> callback) override;
 
+  void AsyncCompareDelete(const std::string &table_name,
+                          const std::string &key,
+                          const std::string &expected,
+                          Postable<void(bool)> callback) override;
+
   void AsyncBatchDelete(const std::string &table_name,
                         const std::vector<std::string> &keys,
                         Postable<void(int64_t)> callback) override;

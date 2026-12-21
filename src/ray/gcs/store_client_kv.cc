@@ -99,6 +99,14 @@ void StoreClientInternalKV::Put(const std::string &ns,
       table_name_, MakeKey(ns, key), std::move(value), overwrite, std::move(callback));
 }
 
+void StoreClientInternalKV::CompareDelete(const std::string &ns,
+                                          const std::string &key,
+                                          const std::string &expected,
+                                          Postable<void(bool)> callback) {
+  delegate_->AsyncCompareDelete(
+      table_name_, MakeKey(ns, key), expected, std::move(callback));
+}
+
 void StoreClientInternalKV::Del(const std::string &ns,
                                 const std::string &key,
                                 bool del_by_prefix,

@@ -114,6 +114,23 @@ class GcsKVManagerTest : public ::testing::TestWithParam<std::string> {
 
 // This test is intended to be serialized. To avoid callback hell we define helper
 // SyncGet and SyncPut.
+TEST_P(GcsKVManagerTest, CompareDeleteScopesToNamespaceAndExecution) {
+  auto compare = [&](const std::string &expected) {
+    std::promise<bool> p;
+    kv_instance->CompareDelete(
+        "job", "id", expected, {[&p](bool ok) { p.set_value(ok); }, io_service});
+    return p.get_future().get();
+  };
+  ASSERT_TRUE(SyncPut("job", "id", "first", false));
+  ASSERT_TRUE(SyncPut("other", "id", "second", false));
+  ASSERT_FALSE(SyncPut("job", "id", "second", true));
+  EXPECT_FALSE(compare("first"));
+  EXPECT_EQ(SyncGet("job", "id"), "second");
+  EXPECT_TRUE(compare("second"));
+  EXPECT_FALSE(SyncGet("job", "id").has_value());
+  EXPECT_EQ(SyncGet("other", "id"), "second");
+}
+
 TEST_P(GcsKVManagerTest, TestInternalKV) {
   ASSERT_FALSE(SyncGet("N1", "A").has_value());
   ASSERT_TRUE(SyncPut("N1", "A", "B", false));

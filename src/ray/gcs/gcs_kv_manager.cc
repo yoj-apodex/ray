@@ -92,6 +92,25 @@ void GcsInternalKVManager::HandleInternalKVPut(
   }
 }
 
+void GcsInternalKVManager::HandleInternalKVCompareDelete(
+    rpc::InternalKVCompareDeleteRequest request,
+    rpc::InternalKVCompareDeleteReply *reply,
+    rpc::SendReplyCallback send_reply_callback) {
+  auto status = ValidateKey(request.key());
+  if (!status.ok()) {
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, status);
+    return;
+  }
+  auto callback = [reply, send_reply_callback](bool deleted) {
+    reply->set_deleted_num(deleted ? 1 : 0);
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, Status::OK());
+  };
+  kv_instance_->CompareDelete(request.namespace_(),
+                              request.key(),
+                              request.expected(),
+                              {std::move(callback), io_context_});
+}
+
 void GcsInternalKVManager::HandleInternalKVDel(
     rpc::InternalKVDelRequest request,
     rpc::InternalKVDelReply *reply,

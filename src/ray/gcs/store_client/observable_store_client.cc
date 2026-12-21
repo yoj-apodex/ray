@@ -98,6 +98,21 @@ void ObservableStoreClient::AsyncDelete(const std::string &table_name,
       }));
 }
 
+void ObservableStoreClient::AsyncCompareDelete(const std::string &table_name,
+                                               const std::string &key,
+                                               const std::string &expected,
+                                               Postable<void(bool)> callback) {
+  auto start = absl::GetCurrentTimeNanos();
+  storage_operation_count_counter_.Record(1, {{"Operation", "CompareDelete"}});
+  delegate_->AsyncCompareDelete(
+      table_name, key, expected, std::move(callback).OnInvocation([this, start]() {
+        auto end = absl::GetCurrentTimeNanos();
+        storage_operation_latency_in_ms_histogram_.Record(
+            absl::ToDoubleMilliseconds(absl::Nanoseconds(end - start)),
+            {{"Operation", "CompareDelete"}});
+      }));
+}
+
 void ObservableStoreClient::AsyncBatchDelete(const std::string &table_name,
                                              const std::vector<std::string> &keys,
                                              Postable<void(int64_t)> callback) {

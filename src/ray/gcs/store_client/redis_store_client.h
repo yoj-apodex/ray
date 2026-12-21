@@ -57,10 +57,14 @@ struct RedisCommand {
   RedisKey redis_key;
   std::vector<std::string> args;
 
+  // EVAL requires the script and key count before the hash key.
+  std::vector<std::string> before_key = {};
+
   std::vector<std::string> ToRedisArgs() const {
     std::vector<std::string> redis_args;
-    redis_args.reserve(2 + args.size());
+    redis_args.reserve(2 + before_key.size() + args.size());
     redis_args.push_back(command);
+    redis_args.insert(redis_args.end(), before_key.begin(), before_key.end());
     redis_args.push_back(redis_key.ToString());
     for (const auto &arg : args) {
       redis_args.push_back(arg);
@@ -154,6 +158,11 @@ class RedisStoreClient : public StoreClient {
   void AsyncDelete(const std::string &table_name,
                    const std::string &key,
                    Postable<void(bool)> callback) override;
+
+  void AsyncCompareDelete(const std::string &table_name,
+                          const std::string &key,
+                          const std::string &expected,
+                          Postable<void(bool)> callback) override;
 
   void AsyncBatchDelete(const std::string &table_name,
                         const std::vector<std::string> &keys,

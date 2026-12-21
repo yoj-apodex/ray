@@ -84,6 +84,25 @@ class RedisStoreClientTest : public StoreClientTestBase {
   std::atomic<bool> stopped_ = false;
 };
 
+TEST_F(RedisStoreClientTest, CompareDeleteScriptError) {
+  if (std::getenv("REDIS_CHAOS") != nullptr) {
+    GTEST_SKIP() << "Requires a writable Redis server to create the wrong-type key.";
+  }
+  RedisKey hash{::RayConfig::instance().external_storage_namespace(), table_name_};
+  TestSetupUtil::ExecuteRedisCmd(TEST_REDIS_SERVER_PORTS.front(),
+                                 {"SET", hash.ToString(), "not-a-hash"});
+  ++pending_count_;
+  auto failed = [this](bool deleted) {
+    EXPECT_FALSE(deleted);
+    --pending_count_;
+  };
+  store_client_->AsyncCompareDelete(
+      table_name_, "field", "expected", {failed, *io_service_pool_->Get()});
+  WaitPendingDone();
+}
+
+TEST_F(RedisStoreClientTest, AsyncCompareDeleteTest) { TestAsyncCompareDelete(); }
+
 TEST_F(RedisStoreClientTest, AsyncPutAndAsyncGetTest) { TestAsyncPutAndAsyncGet(); }
 
 TEST_F(RedisStoreClientTest, AsyncGetAllAndBatchDeleteTest) {
