@@ -1,5 +1,6 @@
 """Execution fencing regressions. Requires neither a running cluster nor credentials."""
 
+import asyncio
 import json
 import os
 import tempfile
@@ -233,6 +234,30 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             exit_actor.assert_called_once()
         self.assertEqual(json.loads(stored)["status"], "FAILED")
         supervisor._exec_entrypoint.assert_not_called()
+
+    async def test_pending_timeout_reply_lost_retires_queued_actor(self):
+        manager = JobManager.__new__(JobManager)
+        manager.JOB_MONITOR_LOOP_PERIOD_S = 0
+        manager._job_info_client = self.client
+        manager._timeout_check_timer = Mock()
+        manager._timeout_check_timer.time.return_value = 1e12
+        manager.monitored_jobs = set()
+        actor = Mock()
+
+        async def apply(req, timeout):
+            self.gcs.async_internal_kv_get.return_value = req.value
+            raise TimeoutError("ack lost")
+
+        self.put.side_effect = apply
+        with (
+            self.assertLogs(job_manager.logger, level="ERROR"),
+            patch.object(job_manager.ray, "kill") as kill,
+            patch.object(job_manager.ray, "wait", return_value=([], [])),
+        ):
+            await asyncio.wait_for(manager._monitor_job("id", actor, execution_id=A), 2)
+            kill.assert_called_once_with(actor, no_restart=True)
+        self.put.assert_awaited_once()
+        actor.ping.options.assert_not_called()
 
     async def test_monitor_rechecks_ownership_on_storage_error(self):
         manager = JobManager.__new__(JobManager)

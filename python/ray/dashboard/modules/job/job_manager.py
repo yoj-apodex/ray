@@ -229,6 +229,15 @@ class JobManager:
                 if not owns_record(job_info):
                     return
                 job_status = job_info.status
+                # Timeout may have committed before the RPC response was lost.
+                # A queued actor cannot answer ping. Retire only this timed-out
+                # execution, leaving ordinary terminal jobs to finish cleanup.
+                if (
+                    job_status == JobStatus.FAILED
+                    and job_info.error_type
+                    == JobErrorType.JOB_SUPERVISOR_ACTOR_START_TIMEOUT
+                ):
+                    break
                 if job_status == JobStatus.PENDING:
                     # Compare the current time with the job start time.
                     # If the job is still pending, we will set the status
