@@ -54,6 +54,25 @@ class SupervisorRuntimeTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(json.loads(output), [sys.executable, "yes", arg])
 
+    def test_legacy_unquoted_launcher_receives_a_script(self):
+        with tempfile.TemporaryDirectory() as root:
+            tool = Path(root) / "start.sh"
+            tool.write_text(
+                'case "$1" in /*.py) ;; *) exit 31 ;; esac\n'
+                + shlex.quote(sys.executable)
+                + " $@\n"
+            )
+            worker = Path(root) / "worker.py"
+            worker.write_text("import sys; print(sys.executable, sys.argv[1])")
+            actor = self.manager._get_supervisor_runtime_env(
+                {"py_executable": shlex.join(["bash", str(tool)])}, "test"
+            )
+            cmd = actor["py_executable"] + " " + shlex.join([str(worker), "original"])
+            output = subprocess.check_output(
+                ["/bin/bash", "-c", "exec " + cmd], text=True, timeout=15
+            )
+            self.assertEqual(output.strip(), f"{sys.executable} original")
+
     async def test_driver_keeps_user_launcher_and_setup_hook(self):
         for reserved in (True, False):
             for generation in (None, "a" * 32):

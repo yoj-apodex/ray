@@ -511,14 +511,12 @@ class JobManager:
         # restores both original options for the driver from the stored JobInfo.
         launcher = runtime_env.get("py_executable")
         if launcher and sys.platform != "win32":
-            handoff = shlex.join(
-                [
-                    "-S",
-                    "-c",
-                    "import os,sys; os.execv(sys.argv[1], sys.argv[1:])",
-                    sys.executable,
-                ]
+            # Some launchers require a script as the first argument. A single
+            # path also survives legacy shell scripts that forward unquoted $@.
+            bootstrap = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "_supervisor_bootstrap.py"
             )
+            handoff = shlex.join([bootstrap, sys.executable])
             runtime_env["py_executable"] = f"{launcher} {handoff}"
             runtime_env.pop("worker_process_setup_hook", None)
 
