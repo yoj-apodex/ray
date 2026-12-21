@@ -10,9 +10,12 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple, Union
 from ray._private import ray_constants
 from ray._raylet import RAY_INTERNAL_NAMESPACE_PREFIX, GcsClient
 from ray.dashboard.modules.job.common import (
+    JOB_EXECUTION_METADATA_KEY,
     JOB_ID_METADATA_KEY,
+    JobInfo,
     JobInfoStorageClient,
     JobStatus,
+    job_log_filename,
     validate_request_type,
 )
 from ray.dashboard.modules.job.pydantic_models import DriverInfo, JobDetails, JobType
@@ -151,12 +154,12 @@ async def get_driver_jobs(
     gcs_client: GcsClient,
     job_or_submission_id: Optional[str] = None,
     timeout: Optional[int] = None,
-) -> Tuple[Dict[str, JobDetails], Dict[str, DriverInfo]]:
+) -> Tuple[Dict[str, JobDetails], Dict[Tuple[str, Optional[str]], DriverInfo]]:
     """Returns a tuple of dictionaries related to drivers.
 
     The first dictionary contains all driver jobs and is keyed by the job's id.
     The second dictionary contains drivers that belong to submission jobs.
-    It's keyed by the submission job's submission id.
+    It's keyed by submission and execution IDs.
     Only the last driver of a submission job is returned.
 
     An optional job_or_submission_id filter can be provided to only return
@@ -194,9 +197,11 @@ async def get_driver_jobs(
             job = JobDetails(
                 job_id=job_id,
                 type=JobType.DRIVER,
-                status=JobStatus.SUCCEEDED
-                if job_table_entry.is_dead
-                else JobStatus.RUNNING,
+                status=(
+                    JobStatus.SUCCEEDED
+                    if job_table_entry.is_dead
+                    else JobStatus.RUNNING
+                ),
                 entrypoint=job_table_entry.entrypoint,
                 start_time=job_table_entry.start_time,
                 end_time=job_table_entry.end_time,
@@ -213,9 +218,30 @@ async def get_driver_jobs(
                 node_ip_address=job_table_entry.driver_address.ip_address,
                 pid=str(job_table_entry.driver_pid),
             )
-            submission_job_drivers[job_submission_id] = driver
+            execution_id = metadata.get(JOB_EXECUTION_METADATA_KEY)
+            submission_job_drivers[job_submission_id, execution_id] = driver
 
     return jobs, submission_job_drivers
+
+
+def submission_details(submission_id: str, job: JobInfo, drivers) -> JobDetails:
+    """Never pair a reused submission with a previous execution's driver."""
+    driver = drivers.get((submission_id, job.execution_id))
+    if job.status == JobStatus.PENDING:
+        driver = None
+    return JobDetails(
+        **dataclasses.asdict(job),
+        submission_id=submission_id,
+        job_id=driver.id if driver else None,
+        driver_info=driver,
+        driver_execution_id=job.execution_id if driver else None,
+        driver_log_filename=(
+            job_log_filename(submission_id, job.execution_id)
+            if job.execution_id
+            else None
+        ),
+        type=JobType.SUBMISSION,
+    )
 
 
 async def find_job_by_ids(
@@ -233,34 +259,22 @@ async def find_job_by_ids(
     job = driver_jobs.get(job_or_submission_id)
     if job:
         return job
-    # Try to find a driver with the given id
-    submission_id = next(
+    key = next(
         (
-            id
-            for id, driver in submission_job_drivers.items()
+            key
+            for key, driver in submission_job_drivers.items()
             if driver.id == job_or_submission_id
         ),
         None,
     )
-
-    if not submission_id:
-        # If we didn't find a driver with the given id,
-        # then lets try to search for a submission with given id
-        submission_id = job_or_submission_id
-
-    job_info = await job_info_client.get_info(submission_id)
-    if job_info:
-        driver = submission_job_drivers.get(submission_id)
-        job = JobDetails(
-            **dataclasses.asdict(job_info),
-            submission_id=submission_id,
-            job_id=driver.id if driver else None,
-            driver_info=driver,
-            type=JobType.SUBMISSION,
-        )
-        return job
-
-    return None
+    submission_id = key[0] if key else job_or_submission_id
+    info = await job_info_client.get_info(submission_id)
+    if info is None:
+        return None
+    details = submission_details(submission_id, info, submission_job_drivers)
+    if key and details.job_id != job_or_submission_id:
+        return None
+    return details
 
 
 async def find_jobs_by_job_ids(
@@ -281,28 +295,16 @@ async def find_jobs_by_job_ids(
         key: job for key, job in submission_job_drivers.items() if job.id in job_ids
     }
 
-    # Fetch job details for each job
-    job_submission_ids = submission_job_drivers.keys()
-    job_infos = await asyncio.gather(
-        *[
-            job_info_client.get_info(submission_id)
-            for submission_id in job_submission_ids
-        ]
+    submission_ids = {key[0] for key in submission_job_drivers}
+    infos = await asyncio.gather(
+        *(job_info_client.get_info(submission_id) for submission_id in submission_ids)
     )
-
-    return {
-        **driver_jobs,
-        **{
-            submission_job_drivers.get(submission_id).id: JobDetails(
-                **dataclasses.asdict(job_info),
-                submission_id=submission_id,
-                job_id=submission_job_drivers.get(submission_id).id,
-                driver_info=submission_job_drivers.get(submission_id),
-                type=JobType.SUBMISSION,
-            )
-            for job_info, submission_id in zip(job_infos, job_submission_ids)
-        },
-    }
+    for submission_id, info in zip(submission_ids, infos):
+        if info is not None:
+            details = submission_details(submission_id, info, submission_job_drivers)
+            if details.job_id:
+                driver_jobs[details.job_id] = details
+    return driver_jobs
 
 
 def fast_tail_last_n_lines(

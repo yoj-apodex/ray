@@ -9,6 +9,7 @@ type JobDriverLogsProps = {
     | "job_id"
     | "driver_node_id"
     | "submission_id"
+    | "driver_log_filename"
     | "driver_agent_http_address"
     | "driver_info"
     | "type"
@@ -18,7 +19,7 @@ type JobDriverLogsProps = {
 export const JobDriverLogs = ({ job }: JobDriverLogsProps) => {
   const { driver_node_id, submission_id, type } = job;
   const filename = submission_id
-    ? `job-driver-${submission_id}.log`
+    ? job.driver_log_filename ?? `job-driver-${submission_id}.log`
     : undefined;
 
   const { nodeMapByIp } = useContext(GlobalContext);
@@ -51,6 +52,10 @@ export const JobDriverLogs = ({ job }: JobDriverLogsProps) => {
               title: "Driver",
               nodeId: driver_node_id,
               filename,
+              archiveSubmissionId:
+                job.driver_log_filename && submission_id
+                  ? submission_id
+                  : undefined,
             }
           : {
               title: "Driver",

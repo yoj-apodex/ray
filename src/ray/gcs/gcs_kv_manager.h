@@ -15,6 +15,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -66,6 +67,17 @@ class InternalKVInterface {
                    std::string value,
                    bool overwrite,
                    Postable<void(bool)> callback) = 0;
+
+  // A missing replacement requests deletion. Never fall back to unconditional writes.
+  virtual void CompareAndSet(const std::string &ns,
+                             const std::string &key,
+                             const std::string &expected,
+                             std::optional<std::string> replacement,
+                             Postable<void(Status, bool)> callback) {
+    std::move(callback).Post("InternalKV.UnsupportedCompareAndSet",
+                             Status::Invalid("Conditional writes unsupported"),
+                             false);
+  }
 
   /// Delete the key from the store.
   ///
@@ -120,6 +132,15 @@ class GcsInternalKVManager : public rpc::InternalKVGcsServiceHandler {
   void HandleInternalKVPut(rpc::InternalKVPutRequest request,
                            rpc::InternalKVPutReply *reply,
                            rpc::SendReplyCallback send_reply_callback) override;
+
+  void HandleInternalKVCompareDelete(
+      rpc::InternalKVCompareDeleteRequest request,
+      rpc::InternalKVCompareDeleteReply *reply,
+      rpc::SendReplyCallback send_reply_callback) override;
+
+  void HandleInternalKVComparePut(rpc::InternalKVComparePutRequest request,
+                                  rpc::InternalKVComparePutReply *reply,
+                                  rpc::SendReplyCallback send_reply_callback) override;
 
   void HandleInternalKVDel(rpc::InternalKVDelRequest request,
                            rpc::InternalKVDelReply *reply,

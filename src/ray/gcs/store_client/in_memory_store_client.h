@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,12 @@ class InMemoryStoreClient : public StoreClient {
   void AsyncDelete(const std::string &table_name,
                    const std::string &key,
                    Postable<void(bool)> callback) override;
+
+  void AsyncCompareAndSet(const std::string &table_name,
+                          const std::string &key,
+                          const std::string &expected,
+                          std::optional<std::string> replacement,
+                          Postable<void(Status, bool)> callback) override;
 
   void AsyncBatchDelete(const std::string &table_name,
                         const std::vector<std::string> &keys,

@@ -6,7 +6,7 @@ from typing import AsyncIterable, Awaitable, Callable, Dict, List, Optional, Tup
 from ray import ActorID, NodeID, WorkerID
 from ray._common.pydantic_compat import BaseModel
 from ray.core.generated.gcs_pb2 import ActorTableData
-from ray.dashboard.modules.job.common import JOB_LOGS_PATH_TEMPLATE
+from ray.dashboard.modules.job.common import job_log_filename
 from ray.util.state.common import (
     DEFAULT_RPC_TIMEOUT,
     GetLogOptions,
@@ -152,7 +152,7 @@ class LogsManager:
                 "This is likely a bug. Please file an issue."
             )
 
-        log_filename = JOB_LOGS_PATH_TEMPLATE.format(submission_id=sub_job_id)
+        log_filename = job_log_filename(sub_job_id, target_job.execution_id)
         return node_id, log_filename
 
     async def _resolve_worker_file(

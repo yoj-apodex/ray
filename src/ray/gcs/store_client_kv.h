@@ -49,6 +49,12 @@ class StoreClientInternalKV : public InternalKVInterface {
            bool overwrite,
            Postable<void(bool)> callback) override;
 
+  void CompareAndSet(const std::string &ns,
+                     const std::string &key,
+                     const std::string &expected,
+                     std::optional<std::string> replacement,
+                     Postable<void(Status, bool)> callback) override;
+
   void Del(const std::string &ns,
            const std::string &key,
            bool del_by_prefix,

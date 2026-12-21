@@ -42,6 +42,8 @@ from ray.dashboard.modules.job.common import (
     JobSubmitRequest,
     JobSubmitResponse,
     http_uri_components_to_uri,
+    valid_stop_target,
+    write_execution_ids,
 )
 from ray.dashboard.modules.job.pydantic_models import JobDetails, JobType
 from ray.dashboard.modules.job.utils import (
@@ -49,6 +51,7 @@ from ray.dashboard.modules.job.utils import (
     get_driver_jobs,
     get_head_node_id,
     parse_and_validate_request,
+    submission_details,
 )
 from ray.dashboard.modules.version import CURRENT_VERSION, VersionResponse
 from ray.dashboard.subprocesses.module import SubprocessModule
@@ -107,6 +110,27 @@ class RayActivityResponse(BaseModel, extra=Extra.allow):
         return v
 
 
+async def _resolve_job(head, req):
+    """Resolve aliases once at the public boundary. Never pick between two jobs."""
+    key = req.match_info["job_or_submission_id"]
+    job = await find_job_by_ids(head.gcs_client, head._job_info_client, key)
+    if not job:
+        return Response(status=404, text=f"Job {key} does not exist")
+    if job.submission_id != key:
+        # A driver lookup alone cannot disprove a concurrent submission with
+        # that name. History callers always send a submission, never an alias.
+        if (
+            "X-Ray-Require-Legacy" in req.headers
+            or await head._job_info_client.get_info(key) is not None
+        ):
+            return Response(status=409, text="Ambiguous job or submission ID.")
+    return job
+
+
+class JobExecutionMismatch(Exception):
+    """The agent could not confirm the requested execution."""
+
+
 class JobAgentSubmissionClient:
     """A local client for submitting and interacting with jobs on a specific node
     in the remote cluster.
@@ -143,8 +167,25 @@ class JobAgentSubmissionClient:
             else:
                 await self._raise_error(resp)
 
-    async def stop_job_internal(self, job_id: str) -> JobStopResponse:
+    async def stop_job_internal(
+        self, job_id: str, execution_id=None
+    ) -> JobStopResponse:
         logger.debug(f"Stopping job with job_id={job_id}.")
+
+        if execution_id is not None:
+            # Old agents ignore unknown query parameters. A different route
+            # makes their 404 a refusal, never a submission-only stop.
+            async with self._session.post(
+                f"{self._agent_address}/api/job_agent/submissions/conditional-stop",
+                json={"submission_id": job_id, "execution_id": execution_id},
+                headers=self._get_headers(),
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in (404, 409):
+                    raise JobExecutionMismatch()
+                if resp.status != 200:
+                    await self._raise_error(resp)
+                return JobStopResponse(**await resp.json())
 
         async with self._session.post(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/stop",
@@ -169,9 +210,12 @@ class JobAgentSubmissionClient:
             else:
                 await self._raise_error(resp)
 
-    async def get_job_logs_internal(self, job_id: str) -> JobLogsResponse:
+    async def get_job_logs_internal(
+        self, job_id: str, execution_id=None
+    ) -> JobLogsResponse:
         async with self._session.get(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/logs",
+            params={"execution_id": execution_id or ""},
             headers=self._get_headers(),
         ) as resp:
             if resp.status == 200:
@@ -180,10 +224,11 @@ class JobAgentSubmissionClient:
             else:
                 await self._raise_error(resp)
 
-    async def tail_job_logs(self, job_id: str) -> AsyncIterator[str]:
+    async def tail_job_logs(self, job_id: str, execution_id=None) -> AsyncIterator[str]:
         """Get an iterator that follows the logs of a job."""
         ws = await self._session.ws_connect(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/logs/tail",
+            params={"execution_id": execution_id or ""},
             headers=self._get_headers(),
         )
 
@@ -385,6 +430,24 @@ class JobHead(SubprocessModule):
 
         return Response(status=aiohttp.web.HTTPOk.status_code)
 
+    @routes.post("/api/submissions/conditional-delete")
+    async def conditional_delete(self, req: Request) -> Response:
+        from ray.dashboard.modules.job.conditional_delete import delete_if_current
+
+        if (
+            not write_execution_ids()
+            or os.environ.get("RAY_HISTORY_ALLOW_COMPARE_DELETE") != "1"
+        ):
+            return Response(status=503)
+        try:
+            body = await req.json()
+        except ValueError:
+            return Response(status=400)
+        status = await delete_if_current(
+            body, os.environ.get("RAY_HISTORY_CLUSTER_UID"), self
+        )
+        return aiohttp.web.json_response({"deleted": status == 200}, status=status)
+
     @routes.post("/api/jobs/")
     async def submit_job(self, req: Request) -> Response:
         result = await parse_and_validate_request(req, JobSubmitRequest)
@@ -419,28 +482,53 @@ class JobHead(SubprocessModule):
             status=aiohttp.web.HTTPOk.status_code,
         )
 
+    @routes.post("/api/submissions/conditional-stop")
+    async def conditional_stop(self, req: Request) -> Response:
+        # Keep already-versioned jobs stoppable if new ID writes are disabled.
+        cluster_uid = os.environ.get("RAY_HISTORY_CLUSTER_UID")
+        if not cluster_uid:
+            return Response(status=503)
+        try:
+            body = await req.json()
+        except ValueError:
+            return Response(status=400)
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"cluster_uid", "submission_id", "execution_id"}
+            or not valid_stop_target(body["submission_id"], body["execution_id"])
+        ):
+            return Response(status=400)
+        if body["cluster_uid"] != cluster_uid:
+            return Response(status=409)
+        submission_id, execution_id = body["submission_id"], body["execution_id"]
+        info = await self._job_info_client.get_info(submission_id)
+        if info is None or info.execution_id != execution_id:
+            return Response(status=409)
+        if info.status.is_terminal():
+            return aiohttp.web.json_response({"stopped": False})
+        return await self._stop_submission(submission_id, execution_id)
+
     @routes.post("/api/jobs/{job_or_submission_id}/stop")
     async def stop_job(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self.gcs_client,
-            self._job_info_client,
-            job_or_submission_id,
-        )
-        if not job:
-            return Response(
-                text=f"Job {job_or_submission_id} does not exist",
-                status=aiohttp.web.HTTPNotFound.status_code,
-            )
+        job = await _resolve_job(self, req)
+        if isinstance(job, Response):
+            return job
         if job.type is not JobType.SUBMISSION:
             return Response(
                 text="Can only stop submission type jobs",
                 status=aiohttp.web.HTTPBadRequest.status_code,
             )
 
+        if "X-Ray-Require-Legacy" in req.headers and job.execution_id is not None:
+            return Response(status=409, text="Job execution changed.")
+        return await self._stop_submission(job.submission_id, job.execution_id)
+
+    async def _stop_submission(self, submission_id, execution_id) -> Response:
         try:
             job_agent_client = await self.get_target_agent()
-            resp = await job_agent_client.stop_job_internal(job.submission_id)
+            resp = await job_agent_client.stop_job_internal(submission_id, execution_id)
+        except JobExecutionMismatch:
+            return Response(status=409, text="Job execution changed.")
         except Exception:
             return Response(
                 text=traceback.format_exc(),
@@ -453,21 +541,18 @@ class JobHead(SubprocessModule):
 
     @routes.delete("/api/jobs/{job_or_submission_id}")
     async def delete_job(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self.gcs_client,
-            self._job_info_client,
-            job_or_submission_id,
-        )
-        if not job:
-            return Response(
-                text=f"Job {job_or_submission_id} does not exist",
-                status=aiohttp.web.HTTPNotFound.status_code,
-            )
+        job = await _resolve_job(self, req)
+        if isinstance(job, Response):
+            return job
         if job.type is not JobType.SUBMISSION:
             return Response(
                 text="Can only delete submission type jobs",
                 status=aiohttp.web.HTTPBadRequest.status_code,
+            )
+
+        if job.execution_id is not None:
+            return Response(
+                status=409, text="Use conditional deletion for versioned jobs."
             )
 
         try:
@@ -485,17 +570,9 @@ class JobHead(SubprocessModule):
 
     @routes.get("/api/jobs/{job_or_submission_id}")
     async def get_job_info(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self.gcs_client,
-            self._job_info_client,
-            job_or_submission_id,
-        )
-        if not job:
-            return Response(
-                text=f"Job {job_or_submission_id} does not exist",
-                status=aiohttp.web.HTTPNotFound.status_code,
-            )
+        job = await _resolve_job(self, req)
+        if isinstance(job, Response):
+            return job
 
         return Response(
             text=json.dumps(job.dict()),
@@ -512,15 +589,7 @@ class JobHead(SubprocessModule):
         )
 
         submission_jobs = [
-            JobDetails(
-                **dataclasses.asdict(job),
-                submission_id=submission_id,
-                job_id=submission_job_drivers.get(submission_id).id
-                if submission_id in submission_job_drivers
-                else None,
-                driver_info=submission_job_drivers.get(submission_id),
-                type=JobType.SUBMISSION,
-            )
+            submission_details(submission_id, job, submission_job_drivers)
             for submission_id, job in submission_jobs.items()
         ]
         return Response(
@@ -535,17 +604,9 @@ class JobHead(SubprocessModule):
 
     @routes.get("/api/jobs/{job_or_submission_id}/logs")
     async def get_job_logs(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self.gcs_client,
-            self._job_info_client,
-            job_or_submission_id,
-        )
-        if not job:
-            return Response(
-                text=f"Job {job_or_submission_id} does not exist",
-                status=aiohttp.web.HTTPNotFound.status_code,
-            )
+        job = await _resolve_job(self, req)
+        if isinstance(job, Response):
+            return job
 
         if job.type is not JobType.SUBMISSION:
             return Response(
@@ -556,7 +617,9 @@ class JobHead(SubprocessModule):
         try:
             job_agent_client = self.get_job_driver_agent_client(job)
             payload = (
-                await job_agent_client.get_job_logs_internal(job.submission_id)
+                await job_agent_client.get_job_logs_internal(
+                    job.submission_id, job.execution_id
+                )
                 if job_agent_client
                 else JobLogsResponse("")
             )
@@ -574,17 +637,9 @@ class JobHead(SubprocessModule):
         "/api/jobs/{job_or_submission_id}/logs/tail", resp_type=ResponseType.WEBSOCKET
     )
     async def tail_job_logs(self, req: Request) -> StreamResponse:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self.gcs_client,
-            self._job_info_client,
-            job_or_submission_id,
-        )
-        if not job:
-            return Response(
-                text=f"Job {job_or_submission_id} does not exist",
-                status=aiohttp.web.HTTPNotFound.status_code,
-            )
+        job = await _resolve_job(self, req)
+        if isinstance(job, Response):
+            return job
 
         if job.type is not JobType.SUBMISSION:
             return Response(
@@ -595,13 +650,13 @@ class JobHead(SubprocessModule):
         ws = aiohttp.web.WebSocketResponse()
         await ws.prepare(req)
 
+        submission_id, execution_id = job.submission_id, job.execution_id
         driver_agent_http_address = None
         while driver_agent_http_address is None:
-            job = await find_job_by_ids(
-                self.gcs_client,
-                self._job_info_client,
-                job_or_submission_id,
-            )
+            info = await self._job_info_client.get_info(submission_id)
+            if not info or info.execution_id != execution_id:
+                return ws
+            job = submission_details(submission_id, info, {})
             driver_agent_http_address = job.driver_agent_http_address
             status = job.status
             if status.is_terminal() and driver_agent_http_address is None:
@@ -612,7 +667,9 @@ class JobHead(SubprocessModule):
 
         job_agent_client = self.get_job_driver_agent_client(job)
 
-        async for lines in job_agent_client.tail_job_logs(job.submission_id):
+        async for lines in job_agent_client.tail_job_logs(
+            job.submission_id, job.execution_id
+        ):
             await ws.send_str(lines)
 
         return ws
@@ -739,9 +796,11 @@ class JobHead(SubprocessModule):
             )
             return RayActivityResponse(
                 is_active=is_active,
-                reason=f"Number of active drivers: {num_active_drivers}"
-                if num_active_drivers
-                else None,
+                reason=(
+                    f"Number of active drivers: {num_active_drivers}"
+                    if num_active_drivers
+                    else None
+                ),
                 timestamp=current_timestamp,
                 # If latest_job_end_time == 0, no jobs have finished yet so don't
                 # populate last_activity_at

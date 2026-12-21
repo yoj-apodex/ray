@@ -181,11 +181,32 @@ void RedisRequestContext::RedisResponseFn(redisAsyncContext *async_context,
   auto redis_reply = reinterpret_cast<redisReply *>(raw_reply);
   // Error happened.
   if (redis_reply == nullptr || redis_reply->type == REDIS_REPLY_ERROR) {
-    auto error_msg = redis_reply ? redis_reply->str : async_context->errstr;
-    RAY_LOG(ERROR) << "Redis request [" << absl::StrJoin(request_cxt->redis_cmds_, " ")
-                   << "]"
-                   << " failed due to error " << error_msg << ". "
-                   << request_cxt->pending_retries_ << " retries left.";
+    const auto &cmd = request_cxt->redis_cmds_;
+    const bool compare_and_set =
+        cmd.size() >= 2 && cmd[0] == "EVAL" && cmd[1] == kCompareAndSet;
+    // READONLY rejects the write before execution. Never replay an ambiguous
+    // write or log its arguments, and tolerate Redis ACLs that disable EVAL.
+    if (compare_and_set && (!redis_reply || !redis_reply->str ||
+                            std::string(redis_reply->str).find("READONLY ") != 0 ||
+                            request_cxt->pending_retries_ == 0)) {
+      RAY_LOG(WARNING) << "Redis conditional write failed. Outcome unconfirmed.";
+      request_cxt->io_service_.post(
+          [callback = std::move(request_cxt->callback_)]() {
+            if (callback) {
+              callback(nullptr);
+            }
+          },
+          "RedisRequestContext.CompareAndSetFailed");
+      delete request_cxt;
+      return;
+    }
+    if (!compare_and_set) {
+      auto error_msg = redis_reply ? redis_reply->str : async_context->errstr;
+      RAY_LOG(ERROR) << "Redis request [" << absl::StrJoin(request_cxt->redis_cmds_, " ")
+                     << "]"
+                     << " failed due to error " << error_msg << ". "
+                     << request_cxt->pending_retries_ << " retries left.";
+    }
     auto delay = request_cxt->exp_back_off_.Current();
     request_cxt->exp_back_off_.Next();
     // Retry the request after a while.

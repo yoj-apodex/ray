@@ -15,10 +15,10 @@ from ray.dashboard.modules.job.common import (
     JobStopResponse,
     JobSubmitRequest,
     JobSubmitResponse,
+    valid_stop_target,
 )
 from ray.dashboard.modules.job.job_manager import JobManager
-from ray.dashboard.modules.job.pydantic_models import JobType
-from ray.dashboard.modules.job.utils import find_job_by_ids, parse_and_validate_request
+from ray.dashboard.modules.job.utils import parse_and_validate_request
 
 routes = optional_utils.DashboardAgentRouteTable
 logger = logging.getLogger(__name__)
@@ -72,28 +72,49 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
             status=aiohttp.web.HTTPOk.status_code,
         )
 
+    @routes.post("/api/job_agent/submissions/conditional-stop")
+    @optional_utils.init_ray_and_catch_exceptions()
+    async def conditional_stop(self, req: Request) -> Response:
+        # A submission ID is an exact KV key here, never a driver ID alias.
+        try:
+            body = await req.json()
+        except ValueError:
+            return Response(status=400)
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"submission_id", "execution_id"}
+            or not valid_stop_target(body["submission_id"], body["execution_id"])
+        ):
+            return Response(status=400)
+        manager = self.get_job_manager()
+        submission_id, execution_id = body["submission_id"], body["execution_id"]
+        info = await manager.get_job_info(submission_id)
+        if info is None or info.execution_id != execution_id:
+            return Response(status=409)
+        # Versioned actors have execution-specific names, so replacement
+        # between this check and stop_job cannot signal the next submission.
+        stopped = not info.status.is_terminal() and manager.stop_job(
+            submission_id, execution_id
+        )
+        return aiohttp.web.json_response({"stopped": stopped})
+
+    # The Head has already resolved any driver alias. Agent routes take
+    # exact submission keys, even when a key happens to look like a driver ID.
     @routes.post("/api/job_agent/jobs/{job_or_submission_id}/stop")
     @optional_utils.init_ray_and_catch_exceptions()
     async def stop_job(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self._dashboard_agent.gcs_client,
-            self.get_job_manager().job_info_client(),
-            job_or_submission_id,
-        )
+        submission_id = req.match_info["job_or_submission_id"]
+        job = await self.get_job_manager().get_job_info(submission_id)
         if not job:
             return Response(
-                text=f"Job {job_or_submission_id} does not exist",
+                text=f"Job {submission_id} does not exist",
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
-        if job.type is not JobType.SUBMISSION:
-            return Response(
-                text="Can only stop submission type jobs",
-                status=aiohttp.web.HTTPBadRequest.status_code,
-            )
+        if req.query.get("execution_id", "") != (job.execution_id or ""):
+            return Response(status=409, text="Job execution changed.")
 
         try:
-            stopped = self.get_job_manager().stop_job(job.submission_id)
+            stopped = self.get_job_manager().stop_job(submission_id, job.execution_id)
             resp = JobStopResponse(stopped=stopped)
         except Exception:
             return Response(
@@ -108,25 +129,21 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
     @routes.delete("/api/job_agent/jobs/{job_or_submission_id}")
     @optional_utils.init_ray_and_catch_exceptions()
     async def delete_job(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self._dashboard_agent.gcs_client,
-            self.get_job_manager().job_info_client(),
-            job_or_submission_id,
-        )
+        submission_id = req.match_info["job_or_submission_id"]
+        job = await self.get_job_manager().get_job_info(submission_id)
         if not job:
             return Response(
-                text=f"Job {job_or_submission_id} does not exist",
+                text=f"Job {submission_id} does not exist",
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
-        if job.type is not JobType.SUBMISSION:
+
+        if job.execution_id is not None:
             return Response(
-                text="Can only delete submission type jobs",
-                status=aiohttp.web.HTTPBadRequest.status_code,
+                status=409, text="Use conditional deletion for versioned jobs."
             )
 
         try:
-            deleted = await self.get_job_manager().delete_job(job.submission_id)
+            deleted = await self.get_job_manager().delete_job(submission_id)
             resp = JobDeleteResponse(deleted=deleted)
         except Exception:
             return Response(
@@ -141,26 +158,19 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
     @routes.get("/api/job_agent/jobs/{job_or_submission_id}/logs")
     @optional_utils.init_ray_and_catch_exceptions()
     async def get_job_logs(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self._dashboard_agent.gcs_client,
-            self.get_job_manager().job_info_client(),
-            job_or_submission_id,
-        )
+        submission_id = req.match_info["job_or_submission_id"]
+        job = await self.get_job_manager().get_job_info(submission_id)
         if not job:
             return Response(
-                text=f"Job {job_or_submission_id} does not exist",
+                text=f"Job {submission_id} does not exist",
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
 
-        if job.type is not JobType.SUBMISSION:
-            return Response(
-                text="Can only get logs of submission type jobs",
-                status=aiohttp.web.HTTPBadRequest.status_code,
-            )
+        if req.query.get("execution_id", "") != (job.execution_id or ""):
+            return Response(status=409, text="Job execution changed.")
 
         resp = JobLogsResponse(
-            logs=self.get_job_manager().get_job_logs(job.submission_id)
+            logs=self.get_job_manager().get_job_logs(submission_id, job.execution_id)
         )
         return Response(
             text=json.dumps(dataclasses.asdict(resp)), content_type="application/json"
@@ -169,28 +179,23 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
     @routes.get("/api/job_agent/jobs/{job_or_submission_id}/logs/tail")
     @optional_utils.init_ray_and_catch_exceptions()
     async def tail_job_logs(self, req: Request) -> Response:
-        job_or_submission_id = req.match_info["job_or_submission_id"]
-        job = await find_job_by_ids(
-            self._dashboard_agent.gcs_client,
-            self.get_job_manager().job_info_client(),
-            job_or_submission_id,
-        )
+        submission_id = req.match_info["job_or_submission_id"]
+        job = await self.get_job_manager().get_job_info(submission_id)
         if not job:
             return Response(
-                text=f"Job {job_or_submission_id} does not exist",
+                text=f"Job {submission_id} does not exist",
                 status=aiohttp.web.HTTPNotFound.status_code,
             )
 
-        if job.type is not JobType.SUBMISSION:
-            return Response(
-                text="Can only get logs of submission type jobs",
-                status=aiohttp.web.HTTPBadRequest.status_code,
-            )
+        if req.query.get("execution_id", "") != (job.execution_id or ""):
+            return Response(status=409, text="Job execution changed.")
 
         ws = aiohttp.web.WebSocketResponse()
         await ws.prepare(req)
 
-        async for lines in self._job_manager.tail_job_logs(job.submission_id):
+        async for lines in self._job_manager.tail_job_logs(
+            submission_id, job.execution_id
+        ):
             await ws.send_str(lines)
 
         return ws

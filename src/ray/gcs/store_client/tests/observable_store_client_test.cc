@@ -67,6 +67,8 @@ class ObservableStoreClientTest : public StoreClientTestBase {
   ray::observability::FakeCounter fake_storage_operation_count_counter_;
 };
 
+TEST_F(ObservableStoreClientTest, AsyncCompareAndSetTest) { TestAsyncCompareAndSet(); }
+
 TEST_F(ObservableStoreClientTest, AsyncPutAndAsyncGetTest) { TestAsyncPutAndAsyncGet(); }
 
 TEST_F(ObservableStoreClientTest, AsyncGetAllAndBatchDeleteTest) {

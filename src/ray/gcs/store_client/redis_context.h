@@ -18,6 +18,7 @@
 #include <boost/bind/bind.hpp>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,12 @@ struct redisAsyncContext;
 struct redisSSLContext;
 
 namespace ray::gcs {
+
+// This script cannot safely be replayed after an ambiguous transport failure.
+inline constexpr char kCompareAndSet[] =
+    "if redis.call('HGET', KEYS[1], ARGV[1]) == ARGV[2] then "
+    "if ARGV[3] then redis.call('HSET', KEYS[1], ARGV[1], ARGV[3]) return 1 end "
+    "return redis.call('HDEL', KEYS[1], ARGV[1]) end return 0";
 
 /// A simple reply wrapper for redis reply.
 class CallbackReply {

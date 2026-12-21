@@ -230,6 +230,7 @@ def test_job_info_json_to_proto():
         runtime_env={"pip": ["pkg"]},
         driver_agent_http_address="http://localhost:1234",
         driver_node_id="node_id",
+        execution_id="a" * 32,
     )
     info_json = json.dumps(info.to_json())
     info_proto = Parse(info_json, JobsAPIInfo())
@@ -251,6 +252,7 @@ def test_job_info_json_to_proto():
     assert info_proto.error_type == "JOB_SUPERVISOR_ACTOR_UNSCHEDULABLE"
     assert info_proto.driver_agent_http_address == "http://localhost:1234"
     assert info_proto.driver_node_id == "node_id"
+    assert info_proto.execution_id == "a" * 32
 
     minimal_info = JobInfo(status=JobStatus.PENDING, entrypoint="echo hi")
     minimal_info_json = json.dumps(minimal_info.to_json())

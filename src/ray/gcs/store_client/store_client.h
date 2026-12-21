@@ -15,7 +15,9 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ray/common/asio/io_service_pool.h"
@@ -84,6 +86,18 @@ class StoreClient {
   virtual void AsyncDelete(const std::string &table_name,
                            const std::string &key,
                            Postable<void(bool)> callback) = 0;
+
+  /// Atomically replace (or delete for nullopt) only on byte equality. Unsupported
+  /// stores report errors and never fall back to separate reads and writes.
+  virtual void AsyncCompareAndSet(const std::string & /*table_name*/,
+                                  const std::string & /*key*/,
+                                  const std::string & /*expected*/,
+                                  std::optional<std::string> replacement,
+                                  Postable<void(Status, bool)> callback) {
+    std::move(callback).Post("StoreClient.AsyncCompareAndSet.Unsupported",
+                             Status::Invalid("Conditional writes unsupported"),
+                             false);
+  }
 
   /// Batch delete data from the given table asynchronously.
   ///

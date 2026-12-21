@@ -1,6 +1,9 @@
 import asyncio
+import hashlib
 import json
 import logging
+import os
+import re
 import time
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
@@ -24,6 +27,7 @@ from ray.util.annotations import PublicAPI
 # NOTE(edoakes): these constants should be considered a public API because
 # they're exposed in the snapshot API.
 JOB_ID_METADATA_KEY = "job_submission_id"
+JOB_EXECUTION_METADATA_KEY = "ray_job_execution_id"
 JOB_NAME_METADATA_KEY = "job_name"
 JOB_ACTOR_NAME_TEMPLATE = f"{RAY_INTERNAL_NAMESPACE_PREFIX}job_actor_" + "{job_id}"
 # In order to get information about SupervisorActors launched by different jobs,
@@ -32,6 +36,46 @@ SUPERVISOR_ACTOR_RAY_NAMESPACE = "SUPERVISOR_ACTOR_RAY_NAMESPACE"
 JOB_LOGS_PATH_TEMPLATE = "job-driver-{submission_id}.log"
 
 logger = logging.getLogger(__name__)
+
+
+def write_execution_ids() -> bool:
+    # Enable only after all readers and rollback images understand the new field.
+    return os.environ.get("RAY_HISTORY_WRITE_EXECUTION_ID") == "1"
+
+
+def validate_log_id(job_id: str):
+    # This namespace belongs to execution logs, including during rollback.
+    if (
+        "/" in job_id
+        or "\\" in job_id
+        or re.fullmatch(r"execution-[a-f0-9]{32}-[a-f0-9]{64}", job_id)
+    ):
+        raise ValueError("Invalid or reserved submission ID")
+
+
+def job_log_filename(job_id: str, execution_id: Optional[str]) -> str:
+    validate_log_id(job_id)
+    if execution_id is not None:
+        if not re.fullmatch("[0-9a-f]{32}", execution_id):
+            raise ValueError("Invalid execution ID")
+        digest = hashlib.sha256(job_id.encode()).hexdigest()
+        job_id = f"execution-{execution_id}-{digest}"
+    return JOB_LOGS_PATH_TEMPLATE.format(submission_id=job_id)
+
+
+def valid_stop_target(submission_id, execution_id) -> bool:
+    return (
+        isinstance(submission_id, str)
+        and bool(submission_id)
+        and isinstance(execution_id, str)
+        and re.fullmatch("[0-9a-f]{32}", execution_id) is not None
+    )
+
+
+def supervisor_name(job_id: str, execution_id: Optional[str]) -> str:
+    if execution_id is not None:
+        return f"{RAY_INTERNAL_NAMESPACE_PREFIX}job_execution_actor_{execution_id}"
+    return JOB_ACTOR_NAME_TEMPLATE.format(job_id=job_id)
 
 
 @PublicAPI(stability="stable")
@@ -127,6 +171,8 @@ class JobInfo:
     #: The driver process exit code after the driver executed. Return None if driver
     #: doesn't finish executing
     driver_exit_code: Optional[int] = None
+    # Unique per submission, including reuse of a previously deleted job ID.
+    execution_id: Optional[str] = None
 
     def __post_init__(self):
         if isinstance(self.status, str):
@@ -173,6 +219,9 @@ class JobInfo:
         """
 
         json_dict = asdict(self)
+        if self.execution_id is None:
+            # Pre-upgrade readers reject unknown fields, including JSON null.
+            del json_dict["execution_id"]
 
         # Convert enum values to strings.
         json_dict["status"] = str(json_dict["status"])
@@ -241,6 +290,8 @@ class JobInfoStorageClient:
         is not modifying data in the KV store.
         """
         self._gcs_client = gcs_client
+        self._kv_channel = None
+        self._kv_stub = None
         self._export_submission_job_event_logger: logging.Logger = None
         try:
             if (
@@ -261,7 +312,7 @@ class JobInfoStorageClient:
         self,
         job_id: str,
         job_info: JobInfo,
-        overwrite: bool = True,
+        overwrite: bool = False,
         timeout: Optional[int] = 30,
     ) -> bool:
         """Put job info to the internal kv store.
@@ -269,12 +320,14 @@ class JobInfoStorageClient:
         Args:
             job_id: The job id.
             job_info: The job info.
-            overwrite: Whether to overwrite the existing job info.
+            overwrite: Must be False. Status transitions use compare-put.
             timeout: The timeout in seconds for the GCS operation.
 
         Returns:
             True if a new key is added.
         """
+        if overwrite:
+            raise ValueError("Job records must be updated with put_status")
         added_num = await self._gcs_client.async_internal_kv_put(
             self.JOB_DATA_KEY.format(job_id=job_id).encode(),
             json.dumps(job_info.to_json()).encode(),
@@ -282,7 +335,7 @@ class JobInfoStorageClient:
             namespace=ray_constants.KV_NAMESPACE_JOB,
             timeout=timeout,
         )
-        if added_num == 1 or overwrite:
+        if added_num == 1:
             # Write export event if data was updated in the KV store
             try:
                 self._write_submission_job_export_event(job_id, job_info)
@@ -331,23 +384,54 @@ class JobInfoStorageClient:
         self._export_submission_job_event_logger.send_event(submission_event_data)
 
     async def get_info(self, job_id: str, timeout: int = 30) -> Optional[JobInfo]:
-        serialized_info = await self._gcs_client.async_internal_kv_get(
-            self.JOB_DATA_KEY.format(job_id=job_id).encode(),
-            namespace=ray_constants.KV_NAMESPACE_JOB,
-            timeout=timeout,
-        )
+        serialized_info = await self._get_raw(job_id, timeout)
         if serialized_info is None:
             return None
-        else:
-            return JobInfo.from_json(json.loads(serialized_info))
+        return JobInfo.from_json(json.loads(serialized_info))
 
-    async def delete_info(self, job_id: str, timeout: int = 30):
-        await self._gcs_client.async_internal_kv_del(
+    async def _get_raw(self, job_id: str, timeout: Optional[int]):
+        return await self._gcs_client.async_internal_kv_get(
             self.JOB_DATA_KEY.format(job_id=job_id).encode(),
-            False,
             namespace=ray_constants.KV_NAMESPACE_JOB,
             timeout=timeout,
         )
+
+    def _compare_stub(self):
+        if self._kv_stub is None:
+            from ray._private.gcs_utils import GcsChannel
+            from ray.core.generated.gcs_service_pb2_grpc import InternalKVGcsServiceStub
+
+            channel = GcsChannel(gcs_address=self._gcs_client.address, aio=True)
+            channel.connect()
+            # Keep the asyncio channel alive for the lifetime of its stub.
+            self._kv_channel = channel.channel()
+            self._kv_stub = InternalKVGcsServiceStub(self._kv_channel)
+        return self._kv_stub
+
+    async def delete_info(self, job_id: str, timeout: int = 30) -> bool:
+        """Legacy API: only the exact, terminal, unversioned record may be removed."""
+        from ray.core.generated import gcs_service_pb2
+
+        raw = await self._get_raw(job_id, timeout)
+        info = JobInfo.from_json(json.loads(raw)) if raw else None
+        if info is None or not info.status.is_terminal():
+            raise RuntimeError(
+                f"Attempted to delete job '{job_id}', "
+                f"but it is in a non-terminal state {info.status if info else None}."
+            )
+        if info.execution_id is not None:
+            raise RuntimeError("Versioned jobs require conditional deletion.")
+        reply = await self._compare_stub().InternalKVCompareDelete(
+            gcs_service_pb2.InternalKVCompareDeleteRequest(
+                key=self.JOB_DATA_KEY.format(job_id=job_id).encode(),
+                namespace=ray_constants.KV_NAMESPACE_JOB,
+                expected=raw,
+            ),
+            timeout=timeout,
+        )
+        if reply.status.code:
+            raise RuntimeError("Job compare-delete failed")
+        return reply.deleted_num == 1
 
     async def put_status(
         self,
@@ -358,32 +442,63 @@ class JobInfoStorageClient:
         error_type: Optional[JobErrorType] = None,
         jobinfo_replace_kwargs: Optional[Dict[str, Any]] = None,
         timeout: Optional[int] = 30,
-    ):
-        """Puts or updates job status.  Sets end_time if status is terminal."""
+        *,
+        execution_id: Optional[str] = None,
+        expected_status: Optional[JobStatus] = None,
+        expected_start_time: Optional[int] = None,
+        expected_info: Optional[JobInfo] = None,
+    ) -> bool:
+        """Transition exactly this execution. Missing or stale jobs stay untouched."""
+        from ray.core.generated import gcs_service_pb2
 
-        old_info = await self.get_info(job_id, timeout=timeout)
+        raw = await self._get_raw(job_id, timeout)
+        if not raw:
+            return False
+        old_info = JobInfo.from_json(json.loads(raw))
+        if (
+            old_info.execution_id != execution_id
+            or (expected_info is not None and old_info != expected_info)
+            or (
+                execution_id is None
+                and (
+                    expected_start_time is None
+                    or old_info.start_time != expected_start_time
+                )
+            )
+            or old_info.status.is_terminal()
+            or (expected_status is not None and old_info.status != expected_status)
+        ):
+            return False
 
-        if jobinfo_replace_kwargs is None:
-            jobinfo_replace_kwargs = dict()
-        jobinfo_replace_kwargs.update(
+        new_info = replace(
+            old_info,
+            **(jobinfo_replace_kwargs or {}),
+            execution_id=execution_id,
             status=status,
             message=message,
             driver_exit_code=driver_exit_code,
             error_type=error_type,
         )
-        if old_info is not None:
-            if status != old_info.status and old_info.status.is_terminal():
-                assert False, "Attempted to change job status from a terminal state."
-            new_info = replace(old_info, **jobinfo_replace_kwargs)
-        else:
-            new_info = JobInfo(
-                entrypoint="Entrypoint not found.", **jobinfo_replace_kwargs
-            )
-
         if status.is_terminal():
             new_info.end_time = int(time.time() * 1000)
 
-        await self.put_info(job_id, new_info, timeout=timeout)
+        reply = await self._compare_stub().InternalKVComparePut(
+            gcs_service_pb2.InternalKVComparePutRequest(
+                key=self.JOB_DATA_KEY.format(job_id=job_id).encode(),
+                namespace=ray_constants.KV_NAMESPACE_JOB,
+                expected=raw,
+                value=json.dumps(new_info.to_json()).encode(),
+            ),
+            timeout=timeout,
+        )
+        if reply.status.code:
+            raise RuntimeError("Job compare-put failed")
+        if reply.updated:
+            try:
+                self._write_submission_job_export_event(job_id, new_info)
+            except Exception:
+                logger.exception("Error while writing job submission export event.")
+        return reply.updated
 
     async def get_status(self, job_id: str, timeout: int = 30) -> Optional[JobStatus]:
         job_info = await self.get_info(job_id, timeout)

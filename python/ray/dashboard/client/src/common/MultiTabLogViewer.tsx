@@ -147,6 +147,7 @@ type TextData = {
 type FileData = {
   nodeId: string | null;
   filename?: string;
+  archiveSubmissionId?: string;
 };
 type ActorData = {
   actorId: string | null;
@@ -202,10 +203,14 @@ const FileLogViewer = ({
   height = 300,
   nodeId,
   filename,
+  archiveSubmissionId,
 }: {
   height: number;
 } & FileData) => {
-  const apiData = useStateApiLogs({ nodeId, filename }, filename);
+  const apiData = useStateApiLogs(
+    { nodeId, filename, archiveSubmissionId },
+    filename,
+  );
   return <ApiLogViewer apiData={apiData} height={height} />;
 };
 

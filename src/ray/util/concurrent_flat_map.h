@@ -132,6 +132,25 @@ class ConcurrentFlatMap {
     return write_lock.Get().erase(key) > 0;
   }
 
+  // Compare and modify under one lock so a concurrent replacement cannot be lost.
+  template <typename KeyLike>
+  bool CompareAndSet(const KeyLike &key,
+                     const ValueType &expected,
+                     std::optional<ValueType> replacement) {
+    auto write_lock = map_.LockForWrite();
+    auto &map = write_lock.Get();
+    auto it = map.find(key);
+    if (it == map.end() || it->second != expected) {
+      return false;
+    }
+    if (replacement) {
+      it->second = std::move(*replacement);
+    } else {
+      map.erase(it);
+    }
+    return true;
+  }
+
   // Returns the number of keys erased.
   template <typename KeyLike>
   int64_t EraseKeys(absl::Span<KeyLike> keys) {

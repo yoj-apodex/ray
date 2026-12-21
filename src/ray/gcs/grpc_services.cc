@@ -135,6 +135,10 @@ void InternalKVGrpcService::InitServerCallFactories(
   RPC_SERVICE_HANDLER(
       InternalKVGcsService, InternalKVMultiGet, max_active_rpcs_per_handler_)
   RPC_SERVICE_HANDLER(InternalKVGcsService, InternalKVPut, max_active_rpcs_per_handler_)
+  RPC_SERVICE_HANDLER(
+      InternalKVGcsService, InternalKVCompareDelete, max_active_rpcs_per_handler_)
+  RPC_SERVICE_HANDLER(
+      InternalKVGcsService, InternalKVComparePut, max_active_rpcs_per_handler_)
   RPC_SERVICE_HANDLER(InternalKVGcsService, InternalKVDel, max_active_rpcs_per_handler_)
   RPC_SERVICE_HANDLER(
       InternalKVGcsService, InternalKVExists, max_active_rpcs_per_handler_)

@@ -10,6 +10,28 @@ jest.mock("../../service/requestHandlers");
 const mockedGet = jest.mocked(get);
 
 describe("JobDriverLogs", () => {
+  it("uses the exact execution log for a reused submission ID", async () => {
+    mockedGet.mockResolvedValue({ data: "execution log" });
+    render(
+      <JobDriverLogs
+        job={{
+          type: "SUBMISSION",
+          job_id: "02000000",
+          driver_agent_http_address: "127.0.0.1",
+          driver_info: null,
+          submission_id: "reused",
+          driver_node_id: "node-id-0",
+          driver_log_filename: "job-driver-execution-new.log",
+        }}
+      />,
+      { wrapper: TEST_APP_WRAPPER },
+    );
+    await screen.findByText(/execution log/);
+    expect(mockedGet).toBeCalledWith(
+      `api/v0/logs/file?node_id=node-id-0&filename=job-driver-execution-new.log&archive_submission_id=reused&lines=${MAX_LINES_FOR_LOGS}&filter_ansi_code=true`,
+    );
+  });
+
   it("renders", async () => {
     expect.assertions(6);
 

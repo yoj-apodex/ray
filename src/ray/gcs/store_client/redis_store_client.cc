@@ -199,6 +199,30 @@ void RedisStoreClient::AsyncDelete(const std::string &table_name,
   }));
 }
 
+void RedisStoreClient::AsyncCompareAndSet(const std::string &table_name,
+                                          const std::string &key,
+                                          const std::string &expected,
+                                          std::optional<std::string> replacement,
+                                          Postable<void(Status, bool)> callback) {
+  // KEYS contains the namespaced hash. Pass both field and expected bytes
+  // separately through hiredis argv, including embedded NULs.
+  RedisCommand command{"EVAL",
+                       RedisKey{external_storage_namespace_, table_name},
+                       {key, expected},
+                       {kCompareAndSet, "1"}};
+  if (replacement) {
+    command.args.push_back(std::move(*replacement));
+  }
+  auto on_reply = [callback = std::move(callback)](
+                      const std::shared_ptr<CallbackReply> &reply) mutable {
+    std::move(callback).Dispatch(
+        "RedisStoreClient.AsyncCompareAndSet",
+        reply ? Status::OK() : Status::RedisError("Conditional write unconfirmed"),
+        reply && reply->ReadAsInteger() == 1);
+  };
+  SendRedisCmdWithKeys({key}, std::move(command), std::move(on_reply));
+}
+
 void RedisStoreClient::AsyncBatchDelete(const std::string &table_name,
                                         const std::vector<std::string> &keys,
                                         Postable<void(int64_t)> callback) {

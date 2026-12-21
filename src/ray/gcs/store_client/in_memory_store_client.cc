@@ -81,6 +81,16 @@ void InMemoryStoreClient::AsyncDelete(const std::string &table_name,
   std::move(callback).Post("GcsInMemoryStore.Delete", erased);
 }
 
+void InMemoryStoreClient::AsyncCompareAndSet(const std::string &table_name,
+                                             const std::string &key,
+                                             const std::string &expected,
+                                             std::optional<std::string> replacement,
+                                             Postable<void(Status, bool)> callback) {
+  auto &table = GetOrCreateMutableTable(table_name);
+  const bool changed = table.CompareAndSet(key, expected, std::move(replacement));
+  std::move(callback).Post("GcsInMemoryStore.CompareAndSet", Status::OK(), changed);
+}
+
 void InMemoryStoreClient::AsyncBatchDelete(const std::string &table_name,
                                            const std::vector<std::string> &keys,
                                            Postable<void(int64_t)> callback) {

@@ -114,6 +114,35 @@ class GcsKVManagerTest : public ::testing::TestWithParam<std::string> {
 
 // This test is intended to be serialized. To avoid callback hell we define helper
 // SyncGet and SyncPut.
+TEST_P(GcsKVManagerTest, CompareAndSetScopesToNamespaceAndExecution) {
+  auto compare = [&](const std::string &expected,
+                     std::optional<std::string> next = std::nullopt) {
+    std::promise<bool> p;
+    kv_instance->CompareAndSet("job",
+                               "id",
+                               expected,
+                               next,
+                               {[&p](ray::Status status, bool ok) {
+                                  EXPECT_TRUE(status.ok());
+                                  p.set_value(ok);
+                                },
+                                io_service});
+    return p.get_future().get();
+  };
+  ASSERT_TRUE(SyncPut("job", "id", "first", false));
+  ASSERT_TRUE(SyncPut("other", "id", "second", false));
+  ASSERT_FALSE(SyncPut("job", "id", "second", true));
+  EXPECT_FALSE(compare("first"));
+  EXPECT_EQ(SyncGet("job", "id"), "second");
+  EXPECT_FALSE(compare("first", "stale"));
+  EXPECT_TRUE(compare("second", "third"));
+  EXPECT_FALSE(compare("second"));
+  EXPECT_EQ(SyncGet("job", "id"), "third");
+  EXPECT_TRUE(compare("third"));
+  EXPECT_FALSE(SyncGet("job", "id").has_value());
+  EXPECT_EQ(SyncGet("other", "id"), "second");
+}
+
 TEST_P(GcsKVManagerTest, TestInternalKV) {
   ASSERT_FALSE(SyncGet("N1", "A").has_value());
   ASSERT_TRUE(SyncPut("N1", "A", "B", false));

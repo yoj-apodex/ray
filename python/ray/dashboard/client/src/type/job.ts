@@ -69,6 +69,7 @@ export enum JobStatus {
 export type UnifiedJob = {
   job_id: string | null;
   submission_id: string | null;
+  driver_log_filename?: string | null;
   type: string;
   status: JobStatus;
   entrypoint: string;

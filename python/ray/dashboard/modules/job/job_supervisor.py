@@ -21,6 +21,7 @@ from ray._private.utils import remove_ray_internal_flags_from_env
 from ray._raylet import GcsClient
 from ray.actor import ActorHandle
 from ray.dashboard.modules.job.common import (
+    JOB_EXECUTION_METADATA_KEY,
     JOB_ID_METADATA_KEY,
     JOB_NAME_METADATA_KEY,
     JobInfoStorageClient,
@@ -76,16 +77,23 @@ class JobSupervisor:
         gcs_address: str,
         cluster_id_hex: str,
         logs_dir: Optional[str] = None,
+        execution_id: Optional[str] = None,
+        submission_start_time: Optional[int] = None,
     ):
         self._job_id = job_id
+        self._execution_id = execution_id
+        self._submission_start_time = submission_start_time
         gcs_client = GcsClient(address=gcs_address, cluster_id=cluster_id_hex)
         self._job_info_client = JobInfoStorageClient(gcs_client, logs_dir)
         self._log_client = JobLogStorageClient()
         self._entrypoint = entrypoint
 
         # Default metadata if not passed by the user.
-        self._metadata = {JOB_ID_METADATA_KEY: job_id, JOB_NAME_METADATA_KEY: job_id}
-        self._metadata.update(user_metadata)
+        self._metadata = {JOB_NAME_METADATA_KEY: job_id, **user_metadata}
+        self._metadata[JOB_ID_METADATA_KEY] = job_id
+        self._metadata.pop(JOB_EXECUTION_METADATA_KEY, None)
+        if execution_id is not None:
+            self._metadata[JOB_EXECUTION_METADATA_KEY] = execution_id
 
         # Event used to signal that a job should be stopped.
         # Set in the `stop_job` method.
@@ -321,40 +329,55 @@ class JobSupervisor:
             variables.
         3) Handle concurrent events of driver execution and
         """
-        curr_info = await self._job_info_client.get_info(self._job_id)
-        if curr_info is None:
-            raise RuntimeError(f"Status could not be retrieved for job {self._job_id}.")
+        try:
+            curr_info = await self._job_info_client.get_info(self._job_id)
+        except Exception:
+            self._logger.exception("Cannot claim job %s", self._job_id)
+            return ray.actor.exit_actor()
+        if (
+            curr_info is None
+            or curr_info.execution_id != self._execution_id
+            or (
+                self._submission_start_time is not None
+                and curr_info.start_time != self._submission_start_time
+            )
+        ):
+            # An old delayed actor must never adopt a replacement submission.
+            return ray.actor.exit_actor()
         curr_status = curr_info.status
-        curr_message = curr_info.message
         if curr_status == JobStatus.RUNNING:
             raise RuntimeError(
                 f"Job {self._job_id} is already in RUNNING state. "
                 f"JobSupervisor.run() should only be called once. "
             )
         if curr_status != JobStatus.PENDING:
-            raise RuntimeError(
-                f"Job {self._job_id} is not in PENDING state. "
-                f"Current status is {curr_status} with message {curr_message}."
-            )
+            return ray.actor.exit_actor()
 
-        if _start_signal_actor:
-            # Block in PENDING state until start signal received.
-            await _start_signal_actor.wait.remote()
-
-        node = ray._private.worker.global_worker.node
-        driver_agent_http_address = f"http://{build_address(node.node_ip_address, node.dashboard_agent_listen_port)}"
-        driver_node_id = ray.get_runtime_context().get_node_id()
-
-        await self._job_info_client.put_status(
-            self._job_id,
-            JobStatus.RUNNING,
-            jobinfo_replace_kwargs={
-                "driver_agent_http_address": driver_agent_http_address,
-                "driver_node_id": driver_node_id,
-            },
-        )
-
+        # run.remote() is fire-and-forget. Even a lost RUNNING reply must
+        # retire this detached actor, so the monitor can reconcile its state.
         try:
+            if _start_signal_actor:
+                # Block in PENDING state until start signal received.
+                await _start_signal_actor.wait.remote()
+
+            node = ray._private.worker.global_worker.node
+            driver_agent_http_address = f"http://{build_address(node.node_ip_address, node.dashboard_agent_listen_port)}"
+            driver_node_id = ray.get_runtime_context().get_node_id()
+
+            if not await self._job_info_client.put_status(
+                self._job_id,
+                JobStatus.RUNNING,
+                execution_id=self._execution_id,
+                expected_status=JobStatus.PENDING,
+                expected_start_time=curr_info.start_time,
+                jobinfo_replace_kwargs={
+                    "driver_agent_http_address": driver_agent_http_address,
+                    "driver_node_id": driver_node_id,
+                },
+            ):
+                # Lost the PENDING transition to timeout/deletion or ID reuse.
+                return
+
             # Configure environment variables for the child process.
             env = os.environ.copy()
             # Remove internal Ray flags. They present because JobSuperVisor itself is
@@ -368,7 +391,9 @@ class JobSupervisor:
                 "Submitting job with RAY_ADDRESS = "
                 f"{env[ray_constants.RAY_ADDRESS_ENVIRONMENT_VARIABLE]}"
             )
-            log_path = self._log_client.get_log_file_path(self._job_id)
+            log_path = self._log_client.get_log_file_path(
+                self._job_id, self._execution_id
+            )
             child_process = self._exec_entrypoint(env, log_path)
             child_pid = child_process.pid
 
@@ -419,7 +444,12 @@ class JobSupervisor:
                         )
                         self._kill_processes(proc_to_kill, signal.SIGKILL)
 
-                await self._job_info_client.put_status(self._job_id, JobStatus.STOPPED)
+                await self._job_info_client.put_status(
+                    self._job_id,
+                    JobStatus.STOPPED,
+                    execution_id=self._execution_id,
+                    expected_start_time=curr_info.start_time,
+                )
             else:
                 # Child process finished execution and no stop event is set
                 # at the same time
@@ -434,10 +464,14 @@ class JobSupervisor:
                     await self._job_info_client.put_status(
                         self._job_id,
                         JobStatus.SUCCEEDED,
+                        execution_id=self._execution_id,
+                        expected_start_time=curr_info.start_time,
                         driver_exit_code=return_code,
                     )
                 else:
-                    log_tail = await self._log_client.get_last_n_log_lines(self._job_id)
+                    log_tail = await self._log_client.get_last_n_log_lines(
+                        self._job_id, execution_id=self._execution_id
+                    )
                     if log_tail is not None and log_tail != "":
                         message = (
                             "Job entrypoint command "
@@ -454,6 +488,8 @@ class JobSupervisor:
                         self._job_id,
                         JobStatus.FAILED,
                         message=message,
+                        execution_id=self._execution_id,
+                        expected_start_time=curr_info.start_time,
                         driver_exit_code=return_code,
                         error_type=JobErrorType.JOB_ENTRYPOINT_COMMAND_ERROR,
                     )
@@ -466,6 +502,8 @@ class JobSupervisor:
                 await self._job_info_client.put_status(
                     self._job_id,
                     JobStatus.FAILED,
+                    execution_id=self._execution_id,
+                    expected_start_time=curr_info.start_time,
                     message=traceback.format_exc(),
                     error_type=JobErrorType.JOB_ENTRYPOINT_COMMAND_START_ERROR,
                 )
