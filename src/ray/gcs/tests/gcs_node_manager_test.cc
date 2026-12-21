@@ -744,7 +744,7 @@ TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
 
   auto unregister = [&](const std::string &node_id,
                         int &reply_count,
-                        Status &reply_status) {
+                        int &reply_code) {
     rpc::UnregisterNodeRequest request;
     request.set_node_id(node_id);
     request.mutable_node_death_info()->set_reason(
@@ -754,7 +754,7 @@ TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
                         std::function<void()> f1,
                         std::function<void()> f2) {
       ++reply_count;
-      reply_status = status;
+      reply_code = reply.status().code();
     };
     node_manager.HandleUnregisterNode(request, &reply, callback, "");
     while (io_context_->poll() > 0) {
@@ -762,29 +762,40 @@ TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
   };
 
   // 1) Unknown node: the handler must still reply. Returning without a reply leaks
-  //    the gRPC ServerCall slot reserved for this request.
+  //    the gRPC ServerCall slot reserved for this request. The callback's first
+  //    argument is always Status::OK(), so assert the RPC reply status instead.
   int unknown_replies = 0;
-  Status unknown_status = Status::Invalid("no reply sent");
-  unregister(GenNodeInfo()->node_id(), unknown_replies, unknown_status);
+  int unknown_code = -1;
+  unregister(GenNodeInfo()->node_id(), unknown_replies, unknown_code);
   EXPECT_EQ(unknown_replies, 1);
-  EXPECT_TRUE(unknown_status.ok());
+  EXPECT_EQ(StatusCode(unknown_code), StatusCode::OK);
+
+  // Empty node_id parses to the nil NodeID (cache miss) and follows the same path.
+  int empty_replies = 0;
+  int empty_code = -1;
+  unregister("", empty_replies, empty_code);
+  EXPECT_EQ(empty_replies, 1);
+  EXPECT_EQ(StatusCode(empty_code), StatusCode::OK);
 
   // 2) Registered node: the first unregister removes it; a duplicate unregister must
   //    also reply OK instead of silently returning.
   auto node = GenNodeInfo();
   node_manager.AddNode(node);
+  auto node_id = NodeID::FromBinary(node->node_id());
+  ASSERT_TRUE(node_manager.GetAliveNode(node_id).has_value());
 
   int first_replies = 0;
-  Status first_status = Status::Invalid("no reply sent");
-  unregister(node->node_id(), first_replies, first_status);
+  int first_code = -1;
+  unregister(node->node_id(), first_replies, first_code);
   EXPECT_EQ(first_replies, 1);
-  EXPECT_TRUE(first_status.ok());
+  EXPECT_EQ(StatusCode(first_code), StatusCode::OK);
+  ASSERT_FALSE(node_manager.GetAliveNode(node_id).has_value());
 
   int duplicate_replies = 0;
-  Status duplicate_status = Status::Invalid("no reply sent");
-  unregister(node->node_id(), duplicate_replies, duplicate_status);
+  int duplicate_code = -1;
+  unregister(node->node_id(), duplicate_replies, duplicate_code);
   EXPECT_EQ(duplicate_replies, 1);
-  EXPECT_TRUE(duplicate_status.ok());
+  EXPECT_EQ(StatusCode(duplicate_code), StatusCode::OK);
 }
 
 }  // namespace ray
