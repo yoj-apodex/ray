@@ -1,6 +1,7 @@
 """Execution fencing regressions. Requires neither a running cluster nor credentials."""
 
 import asyncio
+import inspect
 import json
 import os
 import tempfile
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 from ray.core.generated import gcs_service_pb2
-from ray.dashboard.modules.job import job_manager, job_supervisor
+from ray.dashboard.modules.job import job_agent, job_head, job_manager, job_supervisor
 from ray.dashboard.modules.job.common import (
     JOB_EXECUTION_METADATA_KEY,
     JOB_ID_METADATA_KEY,
@@ -235,6 +236,56 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(stored)["status"], "FAILED")
         supervisor._exec_entrypoint.assert_not_called()
 
+    async def test_recovery_pins_legacy_actor_before_timeout(self):
+        for lost_ack in (False, True):
+            with self.subTest(lost_ack=lost_ack):
+                manager = JobManager.__new__(JobManager)
+                manager.JOB_MONITOR_LOOP_PERIOD_S = 0
+                manager._job_info_client = self.client
+                manager._timeout_check_timer = Mock()
+                manager._timeout_check_timer.time.return_value = 1e12
+                manager.monitored_jobs = set()
+                actor = Mock()
+                manager._get_actor_for_job = Mock(return_value=actor)
+                self.gcs.async_internal_kv_get.return_value = json.dumps(
+                    record(None).to_json()
+                ).encode()
+
+                async def apply(req, timeout):
+                    manager._get_actor_for_job.assert_called_once_with("id")
+                    self.gcs.async_internal_kv_get.return_value = req.value
+                    if lost_ack:
+                        raise TimeoutError("ack lost")
+                    return self.put.return_value
+
+                self.put.side_effect = apply
+                with (
+                    self.assertLogs(job_manager.logger, level="ERROR"),
+                    patch.object(job_manager.ray, "kill") as kill,
+                ):
+                    await asyncio.wait_for(manager._monitor_job("id", start_time=100), 2)
+                    kill.assert_called_once_with(actor, no_restart=True)
+                manager._get_actor_for_job.assert_called_once_with("id")
+                actor.ping.options.assert_not_called()
+
+    async def test_recovery_rechecks_legacy_record_after_actor_lookup(self):
+        manager = JobManager.__new__(JobManager)
+        manager.JOB_MONITOR_LOOP_PERIOD_S = 0
+        manager._job_info_client = self.client
+        manager._timeout_check_timer = Mock()
+        manager._timeout_check_timer.time.return_value = 1e12
+        manager._get_actor_for_job = Mock()
+        replacement = record(None)
+        replacement.start_time += 1
+        self.gcs.async_internal_kv_get.side_effect = [
+            json.dumps(r.to_json()).encode() for r in (record(None), replacement)
+        ]
+        with patch.object(job_manager.ray, "kill") as kill:
+            await manager._monitor_job_internal("id", start_time=100)
+            kill.assert_not_called()
+        manager._get_actor_for_job.assert_called_once_with("id")
+        self.put.assert_not_called()
+
     async def test_pending_timeout_reply_lost_retires_queued_actor(self):
         manager = JobManager.__new__(JobManager)
         manager.JOB_MONITOR_LOOP_PERIOD_S = 0
@@ -345,6 +396,99 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 validate_log_id(reserved)
             self.assertEqual(job_log_filename("id", None), "job-driver-id.log")
+
+
+class ConditionalStopTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {"RAY_HISTORY_CLUSTER_UID": "cluster"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.body = {"cluster_uid": "cluster", "submission_id": "id", "execution_id": A}
+        self.head = job_head.JobHead.__new__(job_head.JobHead)
+        self.head._job_info_client = Mock()
+        self.head._job_info_client.get_info = AsyncMock(return_value=record(A))
+        self.client = job_head.JobAgentSubmissionClient.__new__(
+            job_head.JobAgentSubmissionClient
+        )
+        self.client._session = Mock()
+        self.client._get_headers = Mock(return_value={})
+        self.head.get_target_agent = AsyncMock(return_value=self.client)
+
+    async def stop(self, **changes):
+        req = SimpleNamespace(json=AsyncMock(return_value=dict(self.body, **changes)))
+        return await self.head.conditional_stop(req)
+
+    async def test_mismatch_or_missing_identity_never_dispatches(self):
+        for changes, status in [
+            (dict(cluster_uid="other"), 409),
+            (dict(execution_id=B), 409),
+            (dict(execution_id=None), 400),
+            (dict(submission_id=""), 400),
+            (dict(extra="field"), 400),
+        ]:
+            self.assertEqual((await self.stop(**changes)).status, status)
+        self.head._job_info_client.get_info.return_value = record(A, JobStatus.SUCCEEDED)
+        self.assertEqual(json.loads((await self.stop()).text), {"stopped": False})
+        os.environ.pop("RAY_HISTORY_CLUSTER_UID")
+        self.assertEqual((await self.stop()).status, 503)
+        self.head.get_target_agent.assert_not_called()
+
+    async def test_old_agent_or_replaced_job_never_falls_back(self):
+        os.environ.pop("RAY_HISTORY_WRITE_EXECUTION_ID", None)
+        for status in (404, 409, 200):
+            response = SimpleNamespace(
+                status=status, json=AsyncMock(return_value={"stopped": True})
+            )
+            post = self.client._session.post
+            post.reset_mock()
+            post.return_value = AsyncMock()
+            post.return_value.__aenter__.return_value = response
+            self.client._agent_address = "http://agent"
+            result = await self.stop()
+            self.assertEqual(result.status, 200 if status == 200 else 409)
+            if status == 200:
+                self.assertEqual(json.loads(result.text), {"stopped": True})
+            post.assert_called_once_with(
+                "http://agent/api/job_agent/submissions/conditional-stop",
+                json={"submission_id": "id", "execution_id": A},
+                headers={},
+                allow_redirects=False,
+            )
+
+    async def test_legacy_history_stop_refuses_versioned_job(self):
+        req = SimpleNamespace(
+            match_info={"job_or_submission_id": "id"},
+            headers={"X-Ray-Require-Legacy": "1"},
+        )
+        job = submission_details("id", record(A), {})
+        head = SimpleNamespace(gcs_client=Mock(), _job_info_client=Mock())
+        with patch.object(job_head, "find_job_by_ids", AsyncMock(return_value=job)):
+            self.assertEqual((await job_head.JobHead.stop_job(head, req)).status, 409)
+
+    async def test_agent_rechecks_exact_submission_and_signals_only_matching_actor(self):
+        manager = Mock()
+        manager.get_job_info = AsyncMock()
+        manager.stop_job.return_value = True
+        agent = SimpleNamespace(get_job_manager=lambda: manager)
+        route = job_agent.JobAgent.conditional_stop
+        self.assertEqual(
+            route.__route_path__, "/api/job_agent/submissions/conditional-stop"
+        )
+        stop = inspect.unwrap(route)
+        req = SimpleNamespace(json=AsyncMock())
+        req.json.return_value = {"submission_id": "id"}
+        self.assertEqual((await stop(agent, req)).status, 400)
+        req.json.return_value = {"submission_id": "id", "execution_id": A}
+        for info in (None, record(None), record(B)):
+            manager.get_job_info.return_value = info
+            self.assertEqual((await stop(agent, req)).status, 409)
+        manager.get_job_info.return_value = record(A, JobStatus.STOPPED)
+        self.assertEqual(json.loads((await stop(agent, req)).text), {"stopped": False})
+        manager.stop_job.assert_not_called()
+        manager.get_job_info.return_value = record(A, JobStatus.RUNNING)
+        self.assertEqual(json.loads((await stop(agent, req)).text), {"stopped": True})
+        manager.get_job_info.assert_awaited_with("id")
+        manager.stop_job.assert_called_once_with("id", A)
 
 
 if __name__ == "__main__":

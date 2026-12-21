@@ -63,6 +63,15 @@ def job_log_filename(job_id: str, execution_id: Optional[str]) -> str:
     return JOB_LOGS_PATH_TEMPLATE.format(submission_id=job_id)
 
 
+def valid_stop_target(submission_id, execution_id) -> bool:
+    return (
+        isinstance(submission_id, str)
+        and bool(submission_id)
+        and isinstance(execution_id, str)
+        and re.fullmatch("[0-9a-f]{32}", execution_id) is not None
+    )
+
+
 def supervisor_name(job_id: str, execution_id: Optional[str]) -> str:
     if execution_id is not None:
         return f"{RAY_INTERNAL_NAMESPACE_PREFIX}job_execution_actor_{execution_id}"

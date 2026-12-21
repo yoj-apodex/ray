@@ -238,6 +238,15 @@ class JobManager:
                     == JobErrorType.JOB_SUPERVISOR_ACTOR_START_TIMEOUT
                 ):
                     break
+                if job_supervisor is None and execution_id is None:
+                    # Pin a recovered legacy actor before a timeout can publish
+                    # FAILED and release its name for reuse. Only this handle
+                    # may be killed, including after a lost CAS response.
+                    if job_status.is_terminal():
+                        return
+                    job_supervisor = self._get_actor_for_job(job_id)
+                    if not owns_record(await read_record()):
+                        return
                 if job_status == JobStatus.PENDING:
                     # Compare the current time with the job start time.
                     # If the job is still pending, we will set the status
@@ -289,10 +298,8 @@ class JobManager:
                         logger.error(err_msg)
                         break
 
-                if job_supervisor is None:
+                if job_supervisor is None and execution_id is not None:
                     job_supervisor = self._get_actor_for_job(job_id, execution_id)
-                    if execution_id is None and not owns_record(await read_record()):
-                        return
 
                 if job_supervisor is None:
                     if job_status.is_terminal():

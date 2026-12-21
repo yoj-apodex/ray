@@ -15,6 +15,7 @@ from ray.dashboard.modules.job.common import (
     JobStopResponse,
     JobSubmitRequest,
     JobSubmitResponse,
+    valid_stop_target,
 )
 from ray.dashboard.modules.job.job_manager import JobManager
 from ray.dashboard.modules.job.pydantic_models import JobType
@@ -71,6 +72,32 @@ class JobAgent(dashboard_utils.DashboardAgentModule):
             content_type="application/json",
             status=aiohttp.web.HTTPOk.status_code,
         )
+
+    @routes.post("/api/job_agent/submissions/conditional-stop")
+    @optional_utils.init_ray_and_catch_exceptions()
+    async def conditional_stop(self, req: Request) -> Response:
+        # A submission ID is an exact KV key here, never a driver ID alias.
+        try:
+            body = await req.json()
+        except ValueError:
+            return Response(status=400)
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"submission_id", "execution_id"}
+            or not valid_stop_target(body["submission_id"], body["execution_id"])
+        ):
+            return Response(status=400)
+        manager = self.get_job_manager()
+        submission_id, execution_id = body["submission_id"], body["execution_id"]
+        info = await manager.get_job_info(submission_id)
+        if info is None or info.execution_id != execution_id:
+            return Response(status=409)
+        # Versioned actors have execution-specific names, so replacement
+        # between this check and stop_job cannot signal the next submission.
+        stopped = not info.status.is_terminal() and manager.stop_job(
+            submission_id, execution_id
+        )
+        return aiohttp.web.json_response({"stopped": stopped})
 
     @routes.post("/api/job_agent/jobs/{job_or_submission_id}/stop")
     @optional_utils.init_ray_and_catch_exceptions()

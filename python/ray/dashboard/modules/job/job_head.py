@@ -42,6 +42,7 @@ from ray.dashboard.modules.job.common import (
     JobSubmitRequest,
     JobSubmitResponse,
     http_uri_components_to_uri,
+    valid_stop_target,
     write_execution_ids,
 )
 from ray.dashboard.modules.job.pydantic_models import JobDetails, JobType
@@ -109,6 +110,10 @@ class RayActivityResponse(BaseModel, extra=Extra.allow):
         return v
 
 
+class JobExecutionMismatch(Exception):
+    """The agent could not confirm the requested execution."""
+
+
 class JobAgentSubmissionClient:
     """A local client for submitting and interacting with jobs on a specific node
     in the remote cluster.
@@ -150,9 +155,23 @@ class JobAgentSubmissionClient:
     ) -> JobStopResponse:
         logger.debug(f"Stopping job with job_id={job_id}.")
 
+        if execution_id is not None:
+            # Old agents ignore unknown query parameters. A different route
+            # makes their 404 a refusal, never a submission-only stop.
+            async with self._session.post(
+                f"{self._agent_address}/api/job_agent/submissions/conditional-stop",
+                json={"submission_id": job_id, "execution_id": execution_id},
+                headers=self._get_headers(),
+                allow_redirects=False,
+            ) as resp:
+                if resp.status in (404, 409):
+                    raise JobExecutionMismatch()
+                if resp.status != 200:
+                    await self._raise_error(resp)
+                return JobStopResponse(**await resp.json())
+
         async with self._session.post(
             f"{self._agent_address}/api/job_agent/jobs/{job_id}/stop",
-            params={"execution_id": execution_id or ""},
             headers=self._get_headers(),
         ) as resp:
             if resp.status == 200:
@@ -446,6 +465,32 @@ class JobHead(SubprocessModule):
             status=aiohttp.web.HTTPOk.status_code,
         )
 
+    @routes.post("/api/submissions/conditional-stop")
+    async def conditional_stop(self, req: Request) -> Response:
+        # Keep already-versioned jobs stoppable if new ID writes are disabled.
+        cluster_uid = os.environ.get("RAY_HISTORY_CLUSTER_UID")
+        if not cluster_uid:
+            return Response(status=503)
+        try:
+            body = await req.json()
+        except ValueError:
+            return Response(status=400)
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"cluster_uid", "submission_id", "execution_id"}
+            or not valid_stop_target(body["submission_id"], body["execution_id"])
+        ):
+            return Response(status=400)
+        if body["cluster_uid"] != cluster_uid:
+            return Response(status=409)
+        submission_id, execution_id = body["submission_id"], body["execution_id"]
+        info = await self._job_info_client.get_info(submission_id)
+        if info is None or info.execution_id != execution_id:
+            return Response(status=409)
+        if info.status.is_terminal():
+            return aiohttp.web.json_response({"stopped": False})
+        return await self._stop_submission(submission_id, execution_id)
+
     @routes.post("/api/jobs/{job_or_submission_id}/stop")
     async def stop_job(self, req: Request) -> Response:
         job_or_submission_id = req.match_info["job_or_submission_id"]
@@ -465,11 +510,16 @@ class JobHead(SubprocessModule):
                 status=aiohttp.web.HTTPBadRequest.status_code,
             )
 
+        if "X-Ray-Require-Legacy" in req.headers and job.execution_id is not None:
+            return Response(status=409, text="Job execution changed.")
+        return await self._stop_submission(job.submission_id, job.execution_id)
+
+    async def _stop_submission(self, submission_id, execution_id) -> Response:
         try:
             job_agent_client = await self.get_target_agent()
-            resp = await job_agent_client.stop_job_internal(
-                job.submission_id, job.execution_id
-            )
+            resp = await job_agent_client.stop_job_internal(submission_id, execution_id)
+        except JobExecutionMismatch:
+            return Response(status=409, text="Job execution changed.")
         except Exception:
             return Response(
                 text=traceback.format_exc(),
