@@ -18,7 +18,7 @@ from ray._private.accelerators.npu import NOSET_ASCEND_RT_VISIBLE_DEVICES_ENV_VA
 from ray._private.accelerators.nvidia_gpu import NOSET_CUDA_VISIBLE_DEVICES_ENV_VAR
 from ray._private.event.event_logger import get_event_logger
 from ray._private.label_utils import validate_label_selector
-from ray._raylet import GcsClient
+from ray._raylet import GcsClient, node_labels_match_selector
 from ray.actor import ActorHandle
 from ray.core.generated.event_pb2 import Event
 from ray.dashboard.consts import (
@@ -48,7 +48,7 @@ from ray.util.scheduling_strategies import (
 )
 
 
-def _cpu_placement(metadata, runtime_env, selector, worker_driver, gpu_driver):
+def _cpu_placement(metadata, runtime_env, selector, *, cpu_driver=False):
     """Resolve once, before PENDING. Old submissions don't declare cpu.arch."""
     default = os.getenv("APODEX_MIXED_CPU_DEFAULT")
     requested = (metadata or {}).get("cpu.arch")
@@ -89,12 +89,13 @@ def _cpu_placement(metadata, runtime_env, selector, worker_driver, gpu_driver):
     # GPU jobs. Use a separate CPU selection for unlabelled helper tasks.
     env["APODEX_CPU_ARCH"] = arch
     runtime["env_vars"] = env
-    if worker_driver and not gpu_driver:
-        # The normal zero-resource driver retains its hard Head affinity.
-        selector = dict(selector or {})
-        # A resource-bearing driver still needs its x86 interpreter.
-        if selector.setdefault("ray.io/node-group", "cpu") != "cpu":
-            raise ValueError("entrypoint_label_selector conflicts with x86 driver")
+    # Keep explicit Head, GPU and custom-resource placement. Even a
+    # zero-resource driver may fall back to DEFAULT when Head lookup fails.
+    selector = dict(selector or {})
+    key = "ray.io/node-group"
+    rule = selector.setdefault(key, "cpu" if cpu_driver else "!cpu-arm")
+    if node_labels_match_selector({key: "cpu-arm"}, {key: rule}):
+        raise ValueError("entrypoint_label_selector permits an ARM driver")
     return {**(metadata or {}), "cpu.arch": arch}, runtime, selector
 
 
@@ -770,19 +771,15 @@ class JobManager:
             if error_message:
                 raise ValueError(error_message)
         validate_log_id(submission_id)
+        # The platform selector must not turn an ordinary Head driver into
+        # a resource-bearing worker request. Decide from user options only.
+        custom = bool(entrypoint_num_gpus or entrypoint_resources or entrypoint_label_selector)
+        resources_specified = custom or entrypoint_num_cpus > 0 or entrypoint_memory > 0
         metadata, runtime_env, entrypoint_label_selector = _cpu_placement(
             metadata,
             runtime_env,
             entrypoint_label_selector,
-            any(
-                (
-                    entrypoint_num_cpus,
-                    entrypoint_memory,
-                    entrypoint_resources,
-                    entrypoint_label_selector,
-                )
-            ),
-            bool(entrypoint_num_gpus),
+            cpu_driver=resources_specified and not custom,
         )
         job_info = JobInfo(
             execution_id=uuid.uuid4().hex if write_execution_ids() else None,
@@ -832,15 +829,6 @@ class JobManager:
         try:
             driver_logger = self._get_job_driver_logger(
                 submission_id, job_info.execution_id
-            )
-            resources_specified = any(
-                [
-                    entrypoint_num_cpus is not None and entrypoint_num_cpus > 0,
-                    entrypoint_num_gpus is not None and entrypoint_num_gpus > 0,
-                    entrypoint_memory is not None and entrypoint_memory > 0,
-                    entrypoint_resources not in [None, {}],
-                    entrypoint_label_selector not in [None, {}],
-                ]
             )
             scheduling_strategy = await self._get_scheduling_strategy(
                 resources_specified
