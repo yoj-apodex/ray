@@ -83,6 +83,7 @@ class JobSupervisor:
         self._job_id = job_id
         self._execution_id = execution_id
         self._submission_start_time = submission_start_time
+        self._worker_options = {}
         gcs_client = GcsClient(address=gcs_address, cluster_id=cluster_id_hex)
         self._job_info_client = JobInfoStorageClient(gcs_client, logs_dir)
         self._log_client = JobLogStorageClient()
@@ -145,6 +146,7 @@ class JobSupervisor:
         """
         # Get the runtime_env set for the supervisor actor.
         curr_runtime_env = dict(ray.get_runtime_context().runtime_env)
+        curr_runtime_env.update(self._worker_options)
         if resources_specified:
             return curr_runtime_env
         # Allow CUDA_VISIBLE_DEVICES to be set normally for the driver's tasks
@@ -356,6 +358,14 @@ class JobSupervisor:
         # run.remote() is fire-and-forget. Even a lost RUNNING reply must
         # retire this detached actor, so the monitor can reconcile its state.
         try:
+            user_env = curr_info.runtime_env or {}
+            if user_env.get("py_executable") and sys.platform != "win32":
+                self._worker_options = {
+                    key: user_env[key]
+                    for key in ("py_executable", "worker_process_setup_hook")
+                    if key in user_env
+                }
+
             if _start_signal_actor:
                 # Block in PENDING state until start signal received.
                 await _start_signal_actor.wait.remote()

@@ -3,7 +3,9 @@ import copy
 import logging
 import os
 import random
+import shlex
 import string
+import sys
 import time
 import traceback
 import uuid
@@ -501,6 +503,24 @@ class JobManager:
         runtime_env = (
             copy.deepcopy(user_runtime_env) if user_runtime_env is not None else {}
         )
+
+        # A user launcher can activate an environment containing upstream Ray.
+        # Keep its shell setup (e.g. PATH and VIRTUAL_ENV), but start the
+        # supervisor worker with the same interpreter as the image's JobAgent.
+        # Do not import a user setup hook in that interpreter. The supervisor
+        # restores both original options for the driver from the stored JobInfo.
+        launcher = runtime_env.get("py_executable")
+        if launcher and sys.platform != "win32":
+            handoff = shlex.join(
+                [
+                    "-S",
+                    "-c",
+                    "import os,sys; os.execv(sys.argv[1], sys.argv[1:])",
+                    sys.executable,
+                ]
+            )
+            runtime_env["py_executable"] = f"{launcher} {handoff}"
+            runtime_env.pop("worker_process_setup_hook", None)
 
         # NOTE(edoakes): Can't use .get(, {}) here because we need to handle the case
         # where env_vars is explicitly set to `None`.
