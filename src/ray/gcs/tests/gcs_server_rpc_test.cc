@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -519,6 +520,85 @@ TEST_F(GcsServerTest, TestWorkerInfo) {
               worker_data->worker_address().worker_id());
 }
 // TODO(sang): Add tests after adding asyncAdd
+
+class GcsServerUnregisterNodeReplyTest : public GcsServerTest {
+ protected:
+  static constexpr int64_t kMaxActiveRpcsPerHandler = 2;
+
+  void SetUp() override {
+    previous_max_active_rpcs_per_handler_ =
+        RayConfig::instance().gcs_max_active_rpcs_per_handler();
+    RayConfig::instance().gcs_max_active_rpcs_per_handler() =
+        kMaxActiveRpcsPerHandler;
+    GcsServerTest::SetUp();
+  }
+
+  void TearDown() override {
+    GcsServerTest::TearDown();
+    RayConfig::instance().gcs_max_active_rpcs_per_handler() =
+        previous_max_active_rpcs_per_handler_;
+  }
+
+ private:
+  int64_t previous_max_active_rpcs_per_handler_ = -1;
+};
+
+TEST_F(GcsServerUnregisterNodeReplyTest, TestDuplicateUnregisterReleasesRpcSlots) {
+  constexpr int64_t kRpcTimeoutMs = 2000;
+  const auto make_unregister_request = [](const std::string &node_id) {
+    rpc::UnregisterNodeRequest request;
+    request.set_node_id(node_id);
+    request.mutable_node_death_info()->set_reason(
+        rpc::NodeDeathInfo::EXPECTED_TERMINATION);
+    return request;
+  };
+
+  auto node = GenNodeInfo();
+  rpc::RegisterNodeRequest register_request;
+  register_request.mutable_node_info()->CopyFrom(*node);
+  ASSERT_TRUE(RegisterNode(register_request));
+
+  rpc::UnregisterNodeReply first_reply;
+  ASSERT_TRUE(
+      client_
+          ->SyncUnregisterNode(
+              make_unregister_request(node->node_id()), &first_reply, kRpcTimeoutMs)
+          .ok());
+  EXPECT_EQ(StatusCode(first_reply.status().code()), StatusCode::OK);
+
+  // Send more duplicate unregister requests concurrently than the handler's
+  // in-flight RPC limit. Each one must reply so the server recycles its slot.
+  std::vector<std::future<bool>> duplicate_replies;
+  for (int i = 0; i < kMaxActiveRpcsPerHandler + 2; ++i) {
+    auto promise = std::make_shared<std::promise<bool>>();
+    duplicate_replies.push_back(promise->get_future());
+    client_->UnregisterNode(
+        make_unregister_request(node->node_id()),
+        [promise](const Status &status, const rpc::UnregisterNodeReply &reply) {
+          promise->set_value(status.ok() &&
+                             StatusCode(reply.status().code()) == StatusCode::OK);
+        },
+        kRpcTimeoutMs);
+  }
+  bool all_replied = true;
+  for (auto &reply : duplicate_replies) {
+    all_replied = WaitReady(std::move(reply), timeout_ms_) && all_replied;
+  }
+  ASSERT_TRUE(all_replied)
+      << "duplicate UnregisterNode requests exhausted the handler's RPC slots";
+
+  // A normal unregister must still receive a reply before the RPC deadline.
+  auto another_node = GenNodeInfo();
+  rpc::RegisterNodeRequest another_register_request;
+  another_register_request.mutable_node_info()->CopyFrom(*another_node);
+  ASSERT_TRUE(RegisterNode(another_register_request));
+
+  rpc::UnregisterNodeReply normal_reply;
+  const Status normal_status = client_->SyncUnregisterNode(
+      make_unregister_request(another_node->node_id()), &normal_reply, kRpcTimeoutMs);
+  ASSERT_TRUE(normal_status.ok()) << normal_status.ToString();
+  EXPECT_EQ(StatusCode(normal_reply.status().code()), StatusCode::OK);
+}
 
 }  // namespace ray
 
