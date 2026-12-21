@@ -733,4 +733,58 @@ TEST_F(GcsNodeManagerTest, TestHandleGetAllNodeAddressAndLiveness) {
   }
 }
 
+TEST_F(GcsNodeManagerTest, TestUnregisterNodeAlwaysReplies) {
+  gcs::GcsNodeManager node_manager(gcs_publisher_.get(),
+                                   gcs_table_storage_.get(),
+                                   *io_context_,
+                                   client_pool_.get(),
+                                   ClusterID::Nil(),
+                                   *fake_ray_event_recorder_,
+                                   "test_session_name");
+
+  auto unregister = [&](const std::string &node_id,
+                        int &reply_count,
+                        Status &reply_status) {
+    rpc::UnregisterNodeRequest request;
+    request.set_node_id(node_id);
+    request.mutable_node_death_info()->set_reason(
+        rpc::NodeDeathInfo::EXPECTED_TERMINATION);
+    rpc::UnregisterNodeReply reply;
+    auto callback = [&](ray::Status status,
+                        std::function<void()> f1,
+                        std::function<void()> f2) {
+      ++reply_count;
+      reply_status = status;
+    };
+    node_manager.HandleUnregisterNode(request, &reply, callback, "");
+    while (io_context_->poll() > 0) {
+    }
+  };
+
+  // 1) Unknown node: the handler must still reply. Returning without a reply leaks
+  //    the gRPC ServerCall slot reserved for this request.
+  int unknown_replies = 0;
+  Status unknown_status = Status::Invalid("no reply sent");
+  unregister(GenNodeInfo()->node_id(), unknown_replies, unknown_status);
+  EXPECT_EQ(unknown_replies, 1);
+  EXPECT_TRUE(unknown_status.ok());
+
+  // 2) Registered node: the first unregister removes it; a duplicate unregister must
+  //    also reply OK instead of silently returning.
+  auto node = GenNodeInfo();
+  node_manager.AddNode(node);
+
+  int first_replies = 0;
+  Status first_status = Status::Invalid("no reply sent");
+  unregister(node->node_id(), first_replies, first_status);
+  EXPECT_EQ(first_replies, 1);
+  EXPECT_TRUE(first_status.ok());
+
+  int duplicate_replies = 0;
+  Status duplicate_status = Status::Invalid("no reply sent");
+  unregister(node->node_id(), duplicate_replies, duplicate_status);
+  EXPECT_EQ(duplicate_replies, 1);
+  EXPECT_TRUE(duplicate_status.ok());
+}
+
 }  // namespace ray

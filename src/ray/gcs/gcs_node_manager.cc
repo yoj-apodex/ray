@@ -178,6 +178,11 @@ void GcsNodeManager::HandleUnregisterNode(rpc::UnregisterNodeRequest request,
       node_id, request.node_death_info(), rpc::GcsNodeInfo::DEAD, current_sys_time_ms());
   if (!node) {
     RAY_LOG(INFO).WithField(node_id) << "Node is already removed";
+    // Always reply, even when the node is already gone. The gRPC server reserves one
+    // in-flight slot per RPC; returning without a reply leaks that slot. Repeated
+    // late UnregisterNode calls can exhaust gcs_max_active_rpcs_per_handler and block
+    // all subsequent UnregisterNode requests.
+    GCS_RPC_SEND_REPLY(send_reply_callback, reply, Status::OK());
     return;
   }
 
