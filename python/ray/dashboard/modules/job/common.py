@@ -446,6 +446,7 @@ class JobInfoStorageClient:
         execution_id: Optional[str] = None,
         expected_status: Optional[JobStatus] = None,
         expected_start_time: Optional[int] = None,
+        expected_info: Optional[JobInfo] = None,
     ) -> bool:
         """Transition exactly this execution. Missing or stale jobs stay untouched."""
         from ray.core.generated import gcs_service_pb2
@@ -456,6 +457,7 @@ class JobInfoStorageClient:
         old_info = JobInfo.from_json(json.loads(raw))
         if (
             old_info.execution_id != execution_id
+            or (expected_info is not None and old_info != expected_info)
             or (
                 execution_id is None
                 and (

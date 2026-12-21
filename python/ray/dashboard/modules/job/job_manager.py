@@ -167,6 +167,31 @@ class JobManager:
         finally:
             self.monitored_jobs.remove(key)
 
+    async def _retire_unstarted_actor(self, actor, job_id, execution_id):
+        """After an unknown timeout commit, require independent, exact actor evidence."""
+        from ray.core.generated.gcs_pb2 import ActorTableData
+
+        try:
+            actor_id = actor._actor_id
+            actors = await self._gcs_client.async_get_all_actor_info(
+                actor_id=actor_id, timeout=5
+            )
+            data = actors.get(actor_id)
+            if (
+                data is not None
+                and data.actor_id == actor_id.binary()
+                and data.name == supervisor_name(job_id, execution_id)
+                and data.ray_namespace == SUPERVISOR_ACTOR_RAY_NAMESPACE
+                and data.state == ActorTableData.PENDING_CREATION
+                and data.num_restarts == 0
+                and data.start_time == 0
+            ):
+                ray.kill(actor, no_restart=True)
+                return
+        except Exception:
+            logger.exception("Cannot confirm queued supervisor for %s", job_id)
+        logger.warning("Unconfirmed supervisor cleanup for %s", job_id)
+
     async def _monitor_job_internal(
         self,
         job_id: str,
@@ -199,7 +224,10 @@ class JobManager:
                     logger.exception("Failed to read job %s. Retrying.", job_id)
                     await asyncio.sleep(self.JOB_MONITOR_LOOP_PERIOD_S)
 
+        uncertain_timeout = False
+
         async def mark_failed(**kwargs):
+            nonlocal uncertain_timeout
             try:
                 return await self._job_info_client.put_status(
                     job_id,
@@ -212,6 +240,10 @@ class JobManager:
             except Exception:
                 # The write may already have committed. Restart from a fresh
                 # observation instead of treating this as an actor failure.
+                uncertain_timeout = (
+                    kwargs.get("error_type")
+                    == JobErrorType.JOB_SUPERVISOR_ACTOR_START_TIMEOUT
+                )
                 logger.exception("Unconfirmed status update for job %s", job_id)
                 return False
 
@@ -227,15 +259,27 @@ class JobManager:
 
                 job_info = await read_record()
                 if not owns_record(job_info):
+                    if uncertain_timeout:
+                        if job_supervisor is not None:
+                            await self._retire_unstarted_actor(
+                                job_supervisor, job_id, execution_id
+                            )
+                        else:
+                            logger.warning("No pinned supervisor for %s", job_id)
                     return
+                uncertain_timeout = False
                 job_status = job_info.status
                 # Timeout may have committed before the RPC response was lost.
                 # A queued actor cannot answer ping. Retire only this timed-out
                 # execution, leaving ordinary terminal jobs to finish cleanup.
-                if (
-                    job_status == JobStatus.FAILED
-                    and job_info.error_type
+                if job_status == JobStatus.FAILED and (
+                    job_info.error_type
                     == JobErrorType.JOB_SUPERVISOR_ACTOR_START_TIMEOUT
+                    or (
+                        job_supervisor is not None
+                        and job_info.error_type
+                        == JobErrorType.JOB_SUPERVISOR_ACTOR_START_FAILURE
+                    )
                 ):
                     break
                 if job_supervisor is None and execution_id is None:
@@ -247,6 +291,10 @@ class JobManager:
                     job_supervisor = self._get_actor_for_job(job_id)
                     if not owns_record(await read_record()):
                         return
+                # Pin versioned actors before a timeout too. put_status rechecks
+                # execution and PENDING against the raw record before the CAS.
+                if job_supervisor is None and execution_id is not None:
+                    job_supervisor = self._get_actor_for_job(job_id, execution_id)
                 if job_status == JobStatus.PENDING:
                     # Compare the current time with the job start time.
                     # If the job is still pending, we will set the status
@@ -297,9 +345,6 @@ class JobManager:
                             continue
                         logger.error(err_msg)
                         break
-
-                if job_supervisor is None and execution_id is not None:
-                    job_supervisor = self._get_actor_for_job(job_id, execution_id)
 
                 if job_supervisor is None:
                     if job_status.is_terminal():
@@ -533,6 +578,55 @@ class JobManager:
             )
         return scheduling_strategy
 
+    async def _reconcile_unconfirmed_create(self, job_id, submitted):
+        """Never re-submit or create an actor after losing the create response."""
+        if submitted.execution_id is None:
+            # Two legacy clients can submit the same payload in the same ms.
+            # Do not claim either request. Only expire an orphan after the
+            # ordinary startup deadline and in the absence of a supervisor.
+            await asyncio.sleep(
+                float(
+                    os.environ.get(
+                        RAY_JOB_START_TIMEOUT_SECONDS_ENV_VAR,
+                        DEFAULT_JOB_START_TIMEOUT_SECONDS,
+                    )
+                )
+            )
+        misses = 0
+        delay = 0
+        while misses < 3:
+            if delay:
+                await asyncio.sleep(delay)
+            try:
+                info = await self._job_info_client.get_info(job_id, timeout=5)
+                if info is None:
+                    misses += 1
+                    delay = self.JOB_MONITOR_LOOP_PERIOD_S
+                    continue
+                if info != submitted or info.status != JobStatus.PENDING:
+                    return
+                if submitted.execution_id is None and self._get_actor_for_job(job_id):
+                    return
+                await self._job_info_client.put_status(
+                    job_id,
+                    JobStatus.FAILED,
+                    message="Job creation was not acknowledged before startup.",
+                    execution_id=submitted.execution_id,
+                    expected_start_time=submitted.start_time,
+                    expected_status=JobStatus.PENDING,
+                    expected_info=submitted,
+                    error_type=JobErrorType.JOB_SUPERVISOR_ACTOR_START_FAILURE,
+                    timeout=5,
+                )
+                return
+            except Exception:
+                # An unavailable store is not an absent record. Back off and
+                # recheck the exact payload even for legacy submissions.
+                delay = min(30, max(1, delay * 2))
+                logger.exception(
+                    "Unconfirmed job creation for %s; retry in %ss", job_id, delay
+                )
+
     async def submit_job(
         self,
         *,
@@ -619,22 +713,43 @@ class JobManager:
             entrypoint_memory=entrypoint_memory,
             entrypoint_resources=entrypoint_resources,
         )
-        new_key_added = await self._job_info_client.put_info(
-            submission_id, job_info, overwrite=False
-        )
+        try:
+            new_key_added = await self._job_info_client.put_info(
+                submission_id, job_info, overwrite=False
+            )
+            if not new_key_added:
+                # The native client can replay a create after losing its reply.
+                # A duplicate response then refers to our own committed record.
+                current = await self._job_info_client.get_info(submission_id, timeout=5)
+                if current == job_info:
+                    if job_info.execution_id is None:
+                        # No proof of ownership. Only check for an expired orphan.
+                        run_background_task(
+                            self._reconcile_unconfirmed_create(submission_id, job_info)
+                        )
+                    else:
+                        # The server-generated ID belongs to this call alone.
+                        new_key_added = True
+        except (Exception, asyncio.CancelledError):
+            run_background_task(
+                self._reconcile_unconfirmed_create(submission_id, job_info)
+            )
+            raise
         if not new_key_added:
             raise ValueError(
                 f"Job with submission_id {submission_id} already exists. "
                 "Please use a different submission_id."
             )
 
-        driver_logger = self._get_job_driver_logger(
-            submission_id, job_info.execution_id
-        )
+        driver_logger = None
+        supervisor = None
         # Wait for the actor to start up asynchronously so this call always
         # returns immediately and we can catch errors with the actor starting
         # up.
         try:
+            driver_logger = self._get_job_driver_logger(
+                submission_id, job_info.execution_id
+            )
             resources_specified = any(
                 [
                     entrypoint_num_cpus is not None and entrypoint_num_cpus > 0,
@@ -701,25 +816,45 @@ class JobManager:
                     start_time=job_info.start_time,
                 )
             )
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
             tb_str = traceback.format_exc()
-            driver_logger.warning(
+            (driver_logger or logger).warning(
                 f"Failed to start supervisor actor for job {submission_id}: '{e}'"
                 f". Full traceback:\n{tb_str}"
             )
-            await self._job_info_client.put_status(
-                submission_id,
-                JobStatus.FAILED,
-                message=(
-                    f"Failed to start supervisor actor {submission_id}: '{e}'"
-                    f". Full traceback:\n{tb_str}"
-                ),
-                execution_id=job_info.execution_id,
-                expected_start_time=job_info.start_time,
-                error_type=JobErrorType.JOB_SUPERVISOR_ACTOR_START_FAILURE,
-            )
+            failed = False
+            try:
+                failed = await self._job_info_client.put_status(
+                    submission_id,
+                    JobStatus.FAILED,
+                    message=(
+                        f"Failed to start supervisor actor {submission_id}: '{e}'"
+                        f". Full traceback:\n{tb_str}"
+                    ),
+                    execution_id=job_info.execution_id,
+                    expected_start_time=job_info.start_time,
+                    expected_status=JobStatus.PENDING,
+                    error_type=JobErrorType.JOB_SUPERVISOR_ACTOR_START_FAILURE,
+                )
+            finally:
+                if not failed:
+                    # Creation was confirmed. Keep the original handle: run()
+                    # could have started, or FAILED may have lost its reply.
+                    run_background_task(
+                        self._monitor_job(
+                            submission_id,
+                            job_supervisor=supervisor,
+                            execution_id=job_info.execution_id,
+                            start_time=job_info.start_time,
+                        )
+                    )
+            if failed and supervisor is not None:
+                ray.kill(supervisor, no_restart=True)
+            if isinstance(e, asyncio.CancelledError):
+                raise
         finally:
-            close_logger_file_descriptor(driver_logger)
+            if driver_logger is not None:
+                close_logger_file_descriptor(driver_logger)
 
         return submission_id
 

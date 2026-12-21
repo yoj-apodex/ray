@@ -63,6 +63,254 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
             request.start()
             self.addCleanup(request.stop)
 
+    def pending_manager(self):
+        manager = JobManager.__new__(JobManager)
+        manager._job_info_client = self.client
+        manager._recover_running_jobs_event = asyncio.Event()
+        manager._recover_running_jobs_event.set()
+        manager._get_job_driver_logger = Mock()
+        manager._supervisor_actor_cls = Mock()
+        manager._timeout_check_timer = Mock()
+        manager._timeout_check_timer.time.return_value = 1e12
+        manager._get_actor_for_job = Mock(return_value=None)
+        manager.JOB_MONITOR_LOOP_PERIOD_S = 0
+        manager.monitored_jobs = set()
+        manager._gcs_client = self.gcs
+        return manager
+
+    async def test_create_reply_lost_reconciles_only_original_pending(self):
+        manager = self.pending_manager()
+        stored = None
+        work = []
+
+        async def create(key, value, *args, **kwargs):
+            nonlocal stored
+            stored = value
+            raise TimeoutError("committed, response lost")
+
+        async def transition(req, timeout):
+            nonlocal stored
+            self.assertEqual(req.expected, stored)
+            stored = req.value
+            raise TimeoutError("terminal response lost")
+
+        self.gcs.async_internal_kv_put = AsyncMock(side_effect=create)
+        self.gcs.async_internal_kv_get.side_effect = lambda *a, **k: stored
+        self.put.side_effect = transition
+        with (
+            patch.object(job_manager, "write_execution_ids", return_value=True),
+            patch.object(job_manager, "run_background_task", work.append),
+            self.assertRaises(TimeoutError),
+        ):
+            await manager.submit_job(submission_id="id", entrypoint="true")
+        self.assertEqual(len(work), 1)
+        with self.assertLogs(job_manager.logger, level="ERROR"):
+            await work[0]
+        self.assertEqual(json.loads(stored)["status"], "FAILED")
+        self.put.assert_awaited_once()
+        manager._supervisor_actor_cls.options.assert_not_called()
+        manager._get_job_driver_logger.assert_not_called()
+
+    async def test_create_unknown_or_changed_record_is_not_claimed(self):
+        manager = self.pending_manager()
+        for current in (None, record(B), record(A, JobStatus.RUNNING)):
+            self.gcs.async_internal_kv_get.return_value = (
+                json.dumps(current.to_json()).encode() if current else None
+            )
+            await manager._reconcile_unconfirmed_create("id", record(A))
+        self.gcs.async_internal_kv_get.side_effect = [
+            self.raw,
+            json.dumps(record(B).to_json()).encode(),
+        ]
+        await manager._reconcile_unconfirmed_create("id", record(A))
+        self.put.assert_not_called()
+        self.gcs.async_internal_kv_get.side_effect = [
+            TimeoutError(),
+            self.raw,
+            self.raw,
+        ]
+        with self.assertLogs(job_manager.logger, level="ERROR"):
+            await manager._reconcile_unconfirmed_create("id", record(A))
+        self.put.assert_awaited_once()
+
+    async def test_legacy_create_only_expires_an_orphan_after_timeout(self):
+        manager = self.pending_manager()
+        self.gcs.async_internal_kv_get.return_value = json.dumps(
+            record(None).to_json()
+        ).encode()
+        with patch.object(job_manager.asyncio, "sleep", AsyncMock()) as wait:
+            manager._get_actor_for_job.return_value = Mock()
+            await manager._reconcile_unconfirmed_create("id", record(None))
+            wait.assert_awaited_once()
+            self.put.assert_not_called()
+            manager._get_actor_for_job.return_value = None
+            await manager._reconcile_unconfirmed_create("id", record(None))
+        self.put.assert_awaited_once()
+
+    async def test_replayed_create_acknowledges_only_our_execution(self):
+        manager = self.pending_manager()
+        manager._get_job_driver_logger.side_effect = OSError("test startup failure")
+        self.gcs.async_internal_kv_put = AsyncMock(return_value=0)
+        self.gcs.async_internal_kv_get.side_effect = (
+            lambda *a, **k: self.gcs.async_internal_kv_put.await_args.args[1]
+        )
+        with (
+            patch.object(job_manager, "write_execution_ids", return_value=True),
+            self.assertLogs(job_manager.logger, level="WARNING"),
+        ):
+            await manager.submit_job(submission_id="id", entrypoint="true")
+        manager._get_job_driver_logger.assert_called_once()
+        self.put.assert_awaited_once()
+
+    async def test_legacy_unavailable_store_is_not_three_missing_records(self):
+        manager = self.pending_manager()
+        current = json.dumps(record(None).to_json()).encode()
+        self.gcs.async_internal_kv_get.side_effect = [TimeoutError()] * 4 + [
+            current,
+            current,
+        ]
+        with (
+            patch.object(job_manager.asyncio, "sleep", AsyncMock()) as wait,
+            self.assertLogs(job_manager.logger, level="ERROR"),
+        ):
+            await manager._reconcile_unconfirmed_create("id", record(None))
+        self.put.assert_awaited_once()
+        self.assertGreaterEqual(wait.await_count, 5)
+
+    async def test_recovered_execution_pins_supervisor_before_unknown_timeout(self):
+        manager = self.pending_manager()
+        actor = Mock()
+        manager._get_actor_for_job.return_value = actor
+        manager._retire_unstarted_actor = AsyncMock()
+        self.gcs.async_internal_kv_get.side_effect = [
+            self.raw,
+            self.raw,
+            json.dumps(record(B).to_json()).encode(),
+        ]
+        self.put.side_effect = TimeoutError()
+        with self.assertLogs(job_manager.logger, level="ERROR"):
+            await manager._monitor_job("id", execution_id=A)
+        manager._get_actor_for_job.assert_called_once_with("id", A)
+        manager._retire_unstarted_actor.assert_awaited_once_with(actor, "id", A)
+
+    async def test_duplicate_create_does_not_start_recovery(self):
+        manager = self.pending_manager()
+        self.gcs.async_internal_kv_put = AsyncMock(return_value=0)
+        with (
+            patch.object(job_manager, "run_background_task") as background,
+            self.assertRaisesRegex(ValueError, "already exists"),
+        ):
+            await manager.submit_job(submission_id="id", entrypoint="true")
+        background.assert_not_called()
+        manager._get_job_driver_logger.assert_not_called()
+        self.put.assert_not_called()
+
+    async def test_logger_failure_cannot_leave_created_job_pending(self):
+        manager = self.pending_manager()
+        manager._get_job_driver_logger.side_effect = OSError("log unavailable")
+        self.gcs.async_internal_kv_put = AsyncMock(return_value=1)
+        self.gcs.async_internal_kv_get.side_effect = (
+            lambda *a, **k: self.gcs.async_internal_kv_put.await_args.args[1]
+        )
+        with self.assertLogs(job_manager.logger, level="WARNING"):
+            await manager.submit_job(submission_id="id", entrypoint="true")
+        self.assertEqual(
+            json.loads(self.put.await_args.args[0].value)["status"], "FAILED"
+        )
+        manager._supervisor_actor_cls.options.assert_not_called()
+
+    async def test_rejected_run_keeps_original_handle_across_lost_failure_reply(self):
+        for versioned in (False, True):
+            manager = self.pending_manager()
+            manager._gcs_address = "gcs"
+            manager._cluster_id_hex = "cluster"
+            manager._logs_dir = "/tmp"
+            manager._get_scheduling_strategy = AsyncMock(return_value="DEFAULT")
+            manager._get_supervisor_runtime_env = Mock(return_value={})
+            manager.event_logger = None
+            actor = (
+                manager._supervisor_actor_cls.options.return_value.remote.return_value
+            )
+            actor.run.remote.side_effect = RuntimeError("run not delivered")
+            work = []
+            stored = None
+
+            async def create(key, value, *args, **kwargs):
+                nonlocal stored
+                stored = value
+                return 1
+
+            async def fail(req, timeout):
+                nonlocal stored
+                self.assertEqual(req.expected, stored)
+                stored = req.value
+                raise TimeoutError("lost FAILED reply")
+
+            self.gcs.async_internal_kv_put = AsyncMock(side_effect=create)
+            self.gcs.async_internal_kv_get.side_effect = lambda *a, **k: stored
+            self.put.side_effect = fail
+            with (
+                patch.object(
+                    job_manager, "write_execution_ids", return_value=versioned
+                ),
+                patch.object(job_manager, "run_background_task", work.append),
+                patch.object(job_manager, "close_logger_file_descriptor"),
+                self.assertRaises(TimeoutError),
+            ):
+                await manager.submit_job(submission_id="id", entrypoint="true")
+            self.assertEqual(len(work), 1)
+            with patch.object(job_manager.ray, "kill") as kill:
+                await asyncio.wait_for(work[0], 2)
+                kill.assert_called_once_with(actor, no_restart=True)
+            manager._get_actor_for_job.assert_not_called()
+            actor.ping.options.assert_not_called()
+
+    async def test_only_unstarted_pinned_actor_retired_after_lost_timeout_and_reuse(
+        self,
+    ):
+        from ray.core.generated.gcs_pb2 import ActorTableData
+
+        manager = self.pending_manager()
+        actor = Mock()
+        actor_id = actor._actor_id
+        actor_id.binary.return_value = b"pinned"
+        replacement = json.dumps(record(B, JobStatus.RUNNING).to_json()).encode()
+        for state, restarted, expected in [
+            (ActorTableData.ALIVE, 0, False),
+            (ActorTableData.PENDING_CREATION, 1, False),
+            (ActorTableData.PENDING_CREATION, 0, True),
+        ]:
+            self.gcs.async_internal_kv_get.side_effect = [
+                self.raw,
+                self.raw,
+                replacement,
+            ]
+            self.put.side_effect = TimeoutError()
+            data = ActorTableData(
+                actor_id=b"pinned",
+                state=state,
+                num_restarts=restarted,
+                name=supervisor_name("id", A),
+                ray_namespace=job_manager.SUPERVISOR_ACTOR_RAY_NAMESPACE,
+            )
+            self.gcs.async_get_all_actor_info = AsyncMock(return_value={actor_id: data})
+            with (
+                self.assertLogs(job_manager.logger, level="ERROR"),
+                patch.object(job_manager.ray, "kill") as kill,
+            ):
+                await manager._monitor_job("id", actor, execution_id=A)
+            if expected:
+                kill.assert_called_once_with(actor, no_restart=True)
+            else:
+                kill.assert_not_called()
+            manager._get_actor_for_job.assert_not_called()
+        self.gcs.async_internal_kv_get.side_effect = [self.raw, self.raw, replacement]
+        self.put.side_effect = None
+        self.put.return_value.updated = False
+        with patch.object(job_manager.ray, "kill") as kill:
+            await manager._monitor_job("id", actor, execution_id=A)
+            kill.assert_not_called()
+
     def test_reader_first_rollout(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertFalse(write_execution_ids())
@@ -263,7 +511,9 @@ class ExecutionTests(unittest.IsolatedAsyncioTestCase):
                     self.assertLogs(job_manager.logger, level="ERROR"),
                     patch.object(job_manager.ray, "kill") as kill,
                 ):
-                    await asyncio.wait_for(manager._monitor_job("id", start_time=100), 2)
+                    await asyncio.wait_for(
+                        manager._monitor_job("id", start_time=100), 2
+                    )
                     kill.assert_called_once_with(actor, no_restart=True)
                 manager._get_actor_for_job.assert_called_once_with("id")
                 actor.ping.options.assert_not_called()
@@ -418,6 +668,56 @@ class ConditionalStopTests(unittest.IsolatedAsyncioTestCase):
         req = SimpleNamespace(json=AsyncMock(return_value=dict(self.body, **changes)))
         return await self.head.conditional_stop(req)
 
+    async def test_driver_alias_collision_never_dispatches(self):
+        key = "01000000"
+        req = SimpleNamespace(match_info={"job_or_submission_id": key}, headers={})
+        head = SimpleNamespace(
+            gcs_client=Mock(),
+            _job_info_client=self.head._job_info_client,
+            _stop_submission=AsyncMock(),
+            get_target_agent=AsyncMock(),
+        )
+        other = submission_details("other", record(B, JobStatus.RUNNING), {})
+        with patch.object(job_head, "find_job_by_ids", AsyncMock(return_value=other)):
+            for method in (
+                "stop_job",
+                "delete_job",
+                "get_job_logs",
+                "tail_job_logs",
+                "get_job_info",
+            ):
+                response = await getattr(job_head.JobHead, method)(head, req)
+                self.assertEqual(response.status, 409)
+            head._stop_submission.assert_not_called()
+            head.get_target_agent.assert_not_called()
+            head._job_info_client.get_info.return_value = None
+            await job_head.JobHead.stop_job(head, req)
+            head._stop_submission.assert_awaited_once_with("other", B)
+            req.headers = {"X-Ray-Require-Legacy": "1"}
+            self.assertEqual((await job_head.JobHead.stop_job(head, req)).status, 409)
+        same = submission_details(key, record(A, JobStatus.RUNNING), {})
+        req.headers = {}
+        with patch.object(job_head, "find_job_by_ids", AsyncMock(return_value=same)):
+            await job_head.JobHead.stop_job(head, req)
+        head._stop_submission.assert_awaited_with(key, A)
+
+    async def test_agent_does_not_resolve_forwarded_submission_as_driver(self):
+        manager = Mock()
+        manager.get_job_info = AsyncMock(return_value=record(None, JobStatus.RUNNING))
+        manager.stop_job.return_value = True
+        agent = SimpleNamespace(get_job_manager=lambda: manager)
+        key = "01000000"
+        req = SimpleNamespace(match_info={"job_or_submission_id": key}, query={})
+        response = await inspect.unwrap(job_agent.JobAgent.stop_job)(agent, req)
+        self.assertEqual(response.status, 200)
+        manager.get_job_info.assert_awaited_once_with(key)
+        manager.stop_job.assert_called_once_with(key, None)
+        manager.get_job_info.return_value = None
+        for route in (job_agent.JobAgent.delete_job, job_agent.JobAgent.get_job_logs):
+            self.assertEqual((await inspect.unwrap(route)(agent, req)).status, 404)
+        manager.delete_job.assert_not_called()
+        manager.get_job_logs.assert_not_called()
+
     async def test_mismatch_or_missing_identity_never_dispatches(self):
         for changes, status in [
             (dict(cluster_uid="other"), 409),
@@ -427,7 +727,9 @@ class ConditionalStopTests(unittest.IsolatedAsyncioTestCase):
             (dict(extra="field"), 400),
         ]:
             self.assertEqual((await self.stop(**changes)).status, status)
-        self.head._job_info_client.get_info.return_value = record(A, JobStatus.SUCCEEDED)
+        self.head._job_info_client.get_info.return_value = record(
+            A, JobStatus.SUCCEEDED
+        )
         self.assertEqual(json.loads((await self.stop()).text), {"stopped": False})
         os.environ.pop("RAY_HISTORY_CLUSTER_UID")
         self.assertEqual((await self.stop()).status, 503)
@@ -465,7 +767,9 @@ class ConditionalStopTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(job_head, "find_job_by_ids", AsyncMock(return_value=job)):
             self.assertEqual((await job_head.JobHead.stop_job(head, req)).status, 409)
 
-    async def test_agent_rechecks_exact_submission_and_signals_only_matching_actor(self):
+    async def test_agent_rechecks_exact_submission_and_signals_only_matching_actor(
+        self,
+    ):
         manager = Mock()
         manager.get_job_info = AsyncMock()
         manager.stop_job.return_value = True
