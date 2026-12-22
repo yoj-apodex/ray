@@ -2426,11 +2426,15 @@ def start_ray_client_server(
     )
 
     ray_client_server_host = ray_client_server_ip
+    entrypoint = ["-m", "ray.util.client.server"]
+    if server_type == "specific-server" and "APODEX_MIXED_CPU_DEFAULT" in os.environ:
+        # The selected user Python may have its own upstream Ray wheel.
+        # Keep the server entrypoint from this image in that interpreter.
+        entrypoint = [str(root_ray_dir / "util" / "client" / "server" / "server.py")]
     command = [
         sys.executable,
         setup_worker_path,
-        "-m",
-        "ray.util.client.server",
+        *entrypoint,
         f"--address={address}",
         f"--host={ray_client_server_host}",
         f"--port={ray_client_server_port}",

@@ -1,6 +1,7 @@
 import atexit
 import json
 import logging
+import os
 import socket
 import sys
 import time
@@ -92,8 +93,11 @@ class SpecificServer:
         """Check if the process has exited."""
         try:
             proc = self.process_handle_future.result(timeout=0.1)
-            if proc is not None:
-                return proc.process.poll()
+            # None is a completed failure, unlike a pending Future. Let
+            # the manager reclaim the unused port on its next sweep.
+            if proc is None:
+                return 1
+            return proc.process.poll()
         except futures.TimeoutError:
             return
 
@@ -120,7 +124,9 @@ def _match_running_client_server(command: List[str]) -> bool:
         <py_executable> -m ray.util.client.server <args>
     """
     flattened = " ".join(command)
-    return "-m ray.util.client.server" in flattened
+    return "-m ray.util.client.server" in flattened or any(
+        arg.endswith("/ray/util/client/server/server.py") for arg in command
+    )
 
 
 class ProxyManager:
@@ -643,6 +649,30 @@ def ray_client_server_env_prep(job_config: JobConfig) -> JobConfig:
     return job_config
 
 
+def _validate_client_placement(job_config, init_kwargs):
+    # Validate before _create_runtime_env launches the specific server:
+    # driver env_vars must not override the cluster's selected CPU policy.
+    if "APODEX_MIXED_CPU_DEFAULT" not in os.environ:
+        return
+    reserved = {
+        "APODEX_MIXED_CPU_DEFAULT",
+        "APODEX_CPU_ARCH",
+        "APODEX_WORKER_ARCH",
+        "APODEX_CPU_CAPS",
+        "APODEX_CPUS_PER_WORKER",
+        "RAY_RUNTIME_ENV_HOOK",
+        "RAY_ENABLE_UV_RUN_RUNTIME_ENV",
+        "RAY_JOB_CONFIG_JSON_ENV_VAR",
+        "__RAY_WORKER_PROCESS_SETUP_HOOK_ENV_VAR",
+    }
+    kwargs = json.loads(init_kwargs or "{}")
+    for runtime in (job_config.runtime_env, kwargs.get("runtime_env")):
+        env = (runtime or {}).get("env_vars") or {}
+        conflict = reserved.intersection(env)
+        if conflict:
+            raise ValueError(f"Reserved CPU placement variables: {sorted(conflict)}")
+
+
 def prepare_runtime_init_req(
     init_request: ray_client_pb2.DataRequest,
 ) -> Tuple[ray_client_pb2.DataRequest, JobConfig]:
@@ -659,6 +689,7 @@ def prepare_runtime_init_req(
     if req.job_config:
         job_config = pickle.loads(req.job_config)
     new_job_config = ray_client_server_env_prep(job_config)
+    _validate_client_placement(new_job_config, req.ray_init_kwargs)
     modified_init_req = ray_client_pb2.InitRequest(
         job_config=pickle.dumps(new_job_config),
         ray_init_kwargs=init_request.init.ray_init_kwargs,
@@ -785,6 +816,10 @@ class DataServicerProxy(ray_client_pb2_grpc.RayletDataStreamerServicer):
                             "/tmp/ray/session_latest/logs."
                         )
                 except Exception:
+                    # A failed Init is terminal; there is no live session
+                    # for the client to reconnect to.
+                    cleanup_requested = True
+                    server.set_result(None)
                     init_resp = ray_client_pb2.DataResponse(
                         init=ray_client_pb2.InitResponse(
                             ok=False, msg=traceback.format_exc()
