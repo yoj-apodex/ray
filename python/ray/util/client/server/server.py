@@ -5,6 +5,7 @@ import inspect
 import json
 import logging
 import math
+import os
 import pickle
 import queue
 import threading
@@ -93,6 +94,24 @@ def _use_response_cache(func):
     return wrapper
 
 
+def _client_placement(job_config, kwargs):
+    """Ray Client normally skips driver hooks, including on old clients."""
+    if "APODEX_MIXED_CPU_DEFAULT" not in os.environ:
+        return
+    if os.getenv("RAY_RUNTIME_ENV_HOOK") != "apodex_ray_gpu.hook.mixed_runtime_env_hook":
+        raise RuntimeError("mixed CPU placement hook is missing")
+    # Use the already uploaded URIs, not the original client-local paths.
+    # The server becomes a regular driver so Ray exports the composed
+    # worker setup hook to nested submitters as well.
+    if job_config is not None:
+        # Older connect() callers can supply only ray_init_kwargs.
+        runtime = job_config.runtime_env or kwargs.get("runtime_env")
+        job_config._client_job = False
+        job_config.set_runtime_env(runtime, validate=True)
+        kwargs["runtime_env"] = job_config.runtime_env
+    kwargs["_skip_env_hook"] = False
+
+
 class RayletServicer(ray_client_pb2_grpc.RayletDriverServicer):
     def __init__(self, ray_connect_handler: Callable):
         """Construct a raylet service
@@ -129,6 +148,7 @@ class RayletServicer(ray_client_pb2_grpc.RayletDriverServicer):
             else:
                 extra_kwargs = json.loads(request.ray_init_kwargs or "{}")
                 try:
+                    _client_placement(job_config, extra_kwargs)
                     self.ray_connect_handler(job_config, **extra_kwargs)
                 except Exception as e:
                     logger.exception("Running Ray Init failed:")
